@@ -3,6 +3,15 @@ import test from 'node:test';
 
 import { createBncrInboundHandlers } from '../../src/plugin/inbound-handlers.ts';
 
+async function waitForCalls(getCalls, minLength = 1) {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const calls = getCalls();
+    if (calls.length >= minLength) return calls;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  return getCalls();
+}
+
 function createRuntime(overrides = {}) {
   const calls = {
     refresh: [],
@@ -118,7 +127,7 @@ test('inbound handlers accept inbound and flush/dispatch with canonical agent id
     client: { connId: 'conn-1', clientId: 'client-1' },
     context: null,
   });
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await waitForCalls(() => calls.dispatched);
 
   assert.equal(responses[0][0], true);
   assert.equal(responses[0][1].kind, 'accepted');
@@ -191,6 +200,29 @@ test('inbound handlers run post-ack dispatch through an independent work runner'
   assert.equal(responses.length, 1);
   assert.equal(detachedStarts.length, 1);
   assert.equal(calls.dispatched.length, 1);
+});
+
+test('inbound handlers pass the handler context to detached work', async () => {
+  const resolveGatewayContext = () => ({ marker: 'gateway-context' });
+  const detachedRuns = [];
+  const { runtime } = createRuntime({
+    async runInboundDetached(run) {
+      detachedRuns.push(run);
+      await run();
+    },
+  });
+  const handlers = createBncrInboundHandlers(runtime);
+
+  await handlers.handleInbound({
+    params: { leaseId: 'lease-1' },
+    respond() {},
+    client: { connId: 'conn-1', clientId: 'client-1' },
+    context: { resolveGatewayContext },
+  });
+  await waitForCalls(() => detachedRuns);
+
+  assert.equal(detachedRuns.length, 1);
+  assert.equal(typeof detachedRuns[0], 'function');
 });
 
 test('inbound handlers short-circuit stale events before acceptance', async () => {
@@ -331,7 +363,7 @@ test('inbound handlers dispatch group messages to public after admin recovers a 
     client: { connId: 'conn-1', clientId: 'client-1' },
     context: null,
   });
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await waitForCalls(() => calls.dispatched);
 
   assert.equal(responses[0][0], true);
   assert.equal(responses[0][1].kind, 'accepted');

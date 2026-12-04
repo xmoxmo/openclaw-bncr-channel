@@ -1,9 +1,35 @@
+import { createRequire } from 'node:module';
 import type {
   OpenClawChannelRuntimeApiHolder,
   OpenClawChannelRuntimeContext,
   OpenClawReplyDispatcherPayload,
   OpenClawReplyDispatchInfo,
 } from './channel-runtime-contracts.ts';
+
+type ReplyResolver = (
+  ctx: OpenClawChannelRuntimeContext,
+  replyOptions?: Record<string, unknown>,
+  configOverride?: Record<string, unknown>,
+) => Promise<unknown> | unknown;
+
+type ReplyResolverModule = {
+  getReplyFromConfig?: ReplyResolver;
+};
+
+let cachedReplyResolverModule: ReplyResolverModule | null | undefined;
+
+function resolveReplyResolver(): ReplyResolver | undefined {
+  return cachedReplyResolverModule?.getReplyFromConfig;
+}
+
+const requireHook = createRequire(import.meta.url);
+try {
+  cachedReplyResolverModule = requireHook(
+    'openclaw/plugin-sdk/reply-runtime',
+  ) as ReplyResolverModule;
+} catch {
+  cachedReplyResolverModule = null;
+}
 
 function resolveReplyApi(api: OpenClawChannelRuntimeApiHolder): Record<string, unknown> {
   const reply = api?.runtime?.channel?.reply;
@@ -27,7 +53,11 @@ type BufferedBlockDispatcherParams = {
     disableBlockStreaming?: boolean;
     shouldEmitToolResult?: () => boolean;
   };
-  dispatchReplyFromConfig?: (request: Record<string, unknown>) => Promise<unknown> | unknown;
+  replyResolver?: (
+    ctx: OpenClawChannelRuntimeContext,
+    replyOptions?: Record<string, unknown>,
+    configOverride?: Record<string, unknown>,
+  ) => Promise<unknown> | unknown;
 };
 
 function isPlainConfigPatch(value: unknown): value is Record<string, unknown> {
@@ -141,15 +171,9 @@ export async function dispatchOpenClawReplyWithBufferedBlockDispatcher(
   const reply = resolveReplyApi(api);
   const { agentTurnOwnerConfigOverride, ...dispatchParams } = params;
   const ownerConfigOverride = agentTurnOwnerConfigOverride as Record<string, unknown> | undefined;
-  const dispatchReplyFromConfig = reply.dispatchReplyFromConfig as
-    | ((request: Record<string, unknown>) => Promise<unknown> | unknown)
-    | undefined;
   const dispatchReplyWithBufferedBlockDispatcher = reply.dispatchReplyWithBufferedBlockDispatcher as
     | ((params: BufferedBlockDispatcherParams) => Promise<unknown> | unknown)
     | undefined;
-  if (ownerConfigOverride && typeof dispatchReplyFromConfig !== 'function') {
-    throw new Error('OpenClaw channel reply dispatchReplyFromConfig API is unavailable');
-  }
   if (typeof dispatchReplyWithBufferedBlockDispatcher !== 'function') {
     throw new Error(
       'OpenClaw channel reply dispatchReplyWithBufferedBlockDispatcher API is unavailable',
@@ -158,18 +182,28 @@ export async function dispatchOpenClawReplyWithBufferedBlockDispatcher(
   if (!ownerConfigOverride) {
     return dispatchReplyWithBufferedBlockDispatcher(dispatchParams);
   }
-  const ownerAwareDispatchReplyFromConfig = dispatchReplyFromConfig as (
-    request: Record<string, unknown>,
-  ) => Promise<unknown> | unknown;
+  const runtimeReplyResolver = reply.getReplyFromConfig as ReplyResolver | undefined;
+  const sdkReplyResolver = resolveReplyResolver();
+  const replyResolver = (runtimeReplyResolver ?? sdkReplyResolver) as NonNullable<
+    BufferedBlockDispatcherParams['replyResolver']
+  >;
+  if (typeof replyResolver !== 'function') {
+    throw new Error('OpenClaw reply-runtime getReplyFromConfig API is unavailable');
+  }
   return dispatchReplyWithBufferedBlockDispatcher({
     ...dispatchParams,
-    dispatchReplyFromConfig: (request: Record<string, unknown>) =>
-      ownerAwareDispatchReplyFromConfig({
-        ...request,
-        configOverride: mergeOwnerPatchIntoHostConfigOverride({
-          existingOverride: request.configOverride,
+    replyResolver: (
+      ctx: OpenClawChannelRuntimeContext,
+      replyOptions?: Record<string, unknown>,
+      existingOverride?: unknown,
+    ) =>
+      replyResolver(
+        ctx,
+        replyOptions,
+        mergeOwnerPatchIntoHostConfigOverride({
+          existingOverride,
           ownerPatch: ownerConfigOverride,
         }),
-      }),
+      ),
   } as BufferedBlockDispatcherParams);
 }

@@ -107,6 +107,7 @@ const requiredSourceFiles = [
   'src/openclaw/config-runtime.ts',
   'src/openclaw/inbound-runtime.ts',
   'src/openclaw/inbound-session-runtime.ts',
+  'src/openclaw/detached-turn-runtime.ts',
   'src/openclaw/media-limit-runtime.ts',
   'src/openclaw/session-node-status.ts',
   'src/openclaw/session-reset-runtime.ts',

@@ -39,19 +39,14 @@ function parseText({
 function installHostReplyDispatchSpy(api, calls) {
   const reply = api.runtime.channel.reply;
   const originalBufferedDispatch = reply.dispatchReplyWithBufferedBlockDispatcher;
-  reply.dispatchReplyFromConfig = async (request) => {
-    calls.hostConfigOverrides.push(request?.configOverride);
+  reply.getReplyFromConfig = async (ctx, replyOptions, configOverride) => {
+    calls.hostConfigOverrides.push(configOverride);
     return [];
   };
   reply.dispatchReplyWithBufferedBlockDispatcher = async (params) => {
     calls.replyDispatches.push(params);
-    if (typeof params.dispatchReplyFromConfig === 'function') {
-      await params.dispatchReplyFromConfig({
-        ctx: params.ctx,
-        cfg: params.cfg,
-        dispatcher: {},
-        replyOptions: params.replyOptions,
-      });
+    if (typeof params.replyResolver === 'function') {
+      await params.replyResolver(params.ctx, params.replyOptions ?? {});
     }
     return originalBufferedDispatch({
       ctx: params.ctx,
@@ -263,19 +258,21 @@ test('host standard authorization rejects a non-admin sender', async () => {
   assert.equal(auth.senderIsOwner, false);
 });
 
-test('reply runtime forwards the per-turn owner merge patch unchanged', async () => {
+test('reply runtime forwards the per-turn owner merge patch through replyResolver', async () => {
   const calls = [];
   const api = {
     runtime: {
       channel: {
         reply: {
-          async dispatchReplyFromConfig(request) {
-            calls.push(['dispatchReplyFromConfig', request.configOverride]);
+          async getReplyFromConfig(ctx, replyOptions, configOverride) {
+            calls.push(['getReplyFromConfig', ctx, replyOptions, configOverride]);
             return [];
           },
           async dispatchReplyWithBufferedBlockDispatcher(params) {
             calls.push(['dispatchReplyWithBufferedBlockDispatcher', params]);
-            await params.dispatchReplyFromConfig?.({ ctx: params.ctx, cfg: params.cfg });
+            await params.replyResolver(params.ctx, params.replyOptions ?? {}, {
+              commands: { ownerAllowFrom: ['host-live-owner'] },
+            });
             return 'ok';
           },
         },
@@ -289,14 +286,18 @@ test('reply runtime forwards the per-turn owner merge patch unchanged', async ()
       cfg: { commands: { ownerAllowFrom: [] } },
       agentTurnOwnerConfigOverride: { commands: { ownerAllowFrom: ['kvictor'] } },
       dispatcherOptions: { async deliver() {} },
+      replyOptions: { disableBlockStreaming: true },
     }),
     'ok',
   );
   assert.equal(calls[0][0], 'dispatchReplyWithBufferedBlockDispatcher');
-  assert.equal(typeof calls[0][1].dispatchReplyFromConfig, 'function');
+  assert.equal(typeof calls[0][1].replyResolver, 'function');
+  assert.equal('dispatchReplyFromConfig' in calls[0][1], false);
   assert.deepEqual(calls[1], [
-    'dispatchReplyFromConfig',
-    { commands: { ownerAllowFrom: ['kvictor'] } },
+    'getReplyFromConfig',
+    { SenderId: 'kvictor' },
+    { disableBlockStreaming: true },
+    { commands: { ownerAllowFrom: ['host-live-owner', 'kvictor'] } },
   ]);
 });
 
@@ -311,16 +312,13 @@ test('reply runtime preserves an existing host config override and other dispatc
     runtime: {
       channel: {
         reply: {
-          async dispatchReplyFromConfig(request) {
-            calls.push(request);
+          async getReplyFromConfig(requestCtx, requestReplyOptions, configOverride) {
+            calls.push({ ctx: requestCtx, replyOptions: requestReplyOptions, configOverride });
             return [];
           },
           async dispatchReplyWithBufferedBlockDispatcher(params) {
-            await params.dispatchReplyFromConfig({
-              ctx,
-              cfg,
-              dispatcher: existingShared,
-              configOverride: { agents: { defaults: { timeoutSeconds: 30 } } },
+            await params.replyResolver(ctx, replyOptions, {
+              agents: { defaults: { timeoutSeconds: 30 } },
             });
             return 'ok';
           },
@@ -339,8 +337,8 @@ test('reply runtime preserves an existing host config override and other dispatc
     }),
     'ok',
   );
-  assert.equal(calls[0].dispatcher, existingShared);
   assert.equal('agentTurnOwnerConfigOverride' in calls[0], false);
+  assert.equal(calls[0].dispatcher, undefined);
   assert.deepEqual(calls[0].configOverride, {
     agents: { defaults: { timeoutSeconds: 30 } },
     commands: { ownerAllowFrom: ['kvictor'] },
@@ -361,16 +359,12 @@ test('reply runtime keeps sibling command overrides when the host already has co
     runtime: {
       channel: {
         reply: {
-          async dispatchReplyFromConfig(request) {
-            calls.push(request);
+          async getReplyFromConfig(ctx, replyOptions, configOverride) {
+            calls.push({ ctx, replyOptions, configOverride });
             return [];
           },
           async dispatchReplyWithBufferedBlockDispatcher(params) {
-            await params.dispatchReplyFromConfig({
-              ctx: params.ctx,
-              cfg: params.cfg,
-              configOverride: existingOverride,
-            });
+            await params.replyResolver(params.ctx, params.replyOptions ?? {}, existingOverride);
             return 'ok';
           },
         },
@@ -410,11 +404,15 @@ test('reply runtime rejects a host configOverride shape that conflicts with the 
       runtime: {
         channel: {
           reply: {
-            async dispatchReplyFromConfig() {
+            async getReplyFromConfig() {
               return [];
             },
             async dispatchReplyWithBufferedBlockDispatcher(params) {
-              await params.dispatchReplyFromConfig({ configOverride: item.configOverride });
+              await params.replyResolver(
+                params.ctx,
+                params.replyOptions ?? {},
+                item.configOverride,
+              );
               return 'ok';
             },
           },
@@ -458,29 +456,33 @@ test('ordinary turns keep the host reply dispatch unchanged', async () => {
   );
   assert.equal(calls.length, 1);
   assert.equal('dispatchReplyFromConfig' in calls[0], false);
+  assert.equal('replyResolver' in calls[0], false);
   assert.equal('replyOptions' in calls[0], false);
 });
 
-test('an owner turn fails clearly when the host config patch API is unavailable', async () => {
+test('an owner turn does not require the host runtime to expose getReplyFromConfig', async () => {
+  let resolverParams;
   const api = {
     runtime: {
       channel: {
         reply: {
-          async dispatchReplyWithBufferedBlockDispatcher() {
-            return 'unexpected';
+          async dispatchReplyWithBufferedBlockDispatcher(params) {
+            resolverParams = params;
+            return 'ok';
           },
         },
       },
     },
   };
 
-  await assert.rejects(
-    dispatchOpenClawReplyWithBufferedBlockDispatcher(api, {
+  assert.equal(
+    await dispatchOpenClawReplyWithBufferedBlockDispatcher(api, {
       ctx: { SenderId: 'kvictor' },
       cfg: {},
       agentTurnOwnerConfigOverride: { commands: { ownerAllowFrom: ['kvictor'] } },
       dispatcherOptions: { async deliver() {} },
     }),
-    /dispatchReplyFromConfig API is unavailable/,
+    'ok',
   );
+  assert.equal(typeof resolverParams.replyResolver, 'function');
 });

@@ -171,6 +171,55 @@ test('stored scene names survive events that omit the platform name', () => {
   assert.equal(patch.label, 'tgBot · wind_logs · -1001');
 });
 
+test('stored scene name fallback skips absent names instead of stringifying undefined', () => {
+  const registry = new Map();
+  setSceneRecord(registry, groupRow({ agentId: 'public', groupName: undefined, lastSeenAt: 10 }));
+  setSceneRecord(
+    registry,
+    directRow({ agentId: 'public', sceneKey: 'tgBot:10001', userName: undefined, lastSeenAt: 10 }),
+  );
+
+  assert.equal(resolveBncrSceneName(registry, 'tgBot:-1001', 'public', 'group'), undefined);
+  assert.equal(resolveBncrSceneName(registry, 'tgBot:10001', 'public', 'direct'), undefined);
+
+  const patch = buildBncrInboundSessionIdentityPatch({
+    channelId: 'bncr',
+    accountId: 'Primary',
+    chatType: 'group',
+    displayTo: 'Bncr:qqBot:grp_E76:0',
+    senderId: '9',
+    scene: { platform: 'qqBot', id: 'grp_E76', name: '' },
+  });
+  assert.equal(patch.label, 'qqBot · grp_E76');
+});
+
+test('stored scene name fallback keeps real names and explicit literal values', () => {
+  const registry = new Map();
+  setSceneRecord(registry, groupRow({ agentId: 'public', groupName: 'we', lastSeenAt: 1 }));
+  setSceneRecord(
+    registry,
+    groupRow({
+      agentId: 'orion',
+      sceneKey: 'tgBot:-1002',
+      groupName: 'undefined',
+      lastSeenAt: 2,
+    }),
+  );
+  setSceneRecord(
+    registry,
+    groupRow({
+      agentId: 'orion',
+      sceneKey: 'tgBot:-1003',
+      groupName: '   ',
+      lastSeenAt: 3,
+    }),
+  );
+
+  assert.equal(resolveBncrSceneName(registry, 'tgBot:-1001', 'public', 'group'), 'we');
+  assert.equal(resolveBncrSceneName(registry, 'tgBot:-1002', 'orion', 'group'), 'undefined');
+  assert.equal(resolveBncrSceneName(registry, 'tgBot:-1003', 'orion', 'group'), undefined);
+});
+
 test('direct chats default to 私聊 and groups clear to the host default', () => {
   assert.equal(resolveBncrSessionCategory({ kind: 'direct' }), BNCR_DIRECT_SESSION_CATEGORY);
   assert.equal(

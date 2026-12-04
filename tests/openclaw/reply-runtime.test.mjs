@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
@@ -6,6 +7,19 @@ import {
   formatOpenClawAgentEnvelope,
   resolveOpenClawEnvelopeFormatOptions,
 } from '../../src/openclaw/reply-runtime.ts';
+
+test('built dist contains the migrated reply resolver path', () => {
+  const dist = readFileSync(new URL('../../dist/index.js', import.meta.url), 'utf8');
+  const source = readFileSync(
+    new URL('../../src/openclaw/reply-runtime.ts', import.meta.url),
+    'utf8',
+  );
+
+  assert.match(source, /openclaw\/plugin-sdk\/reply-runtime/);
+  assert.match(source, /runtimeReplyResolver \?\? sdkReplyResolver/);
+  assert.match(source, /replyResolver/);
+  assert.match(dist, /loadBncrRuntimeSync/);
+});
 
 test('reply runtime throws when reply api is unavailable', () => {
   assert.throws(() => resolveOpenClawEnvelopeFormatOptions({}, {}), /reply API is unavailable/);

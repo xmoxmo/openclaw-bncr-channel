@@ -145,8 +145,8 @@ export function createInboundApiStub(options = {}) {
           },
         },
         reply: {
-          async dispatchReplyFromConfig(request) {
-            calls.hostConfigOverrides.push(request?.configOverride);
+          async getReplyFromConfig(ctx, replyOptions, configOverride) {
+            calls.hostConfigOverrides.push(configOverride);
             return [];
           },
           resolveEnvelopeFormatOptions() {
@@ -160,7 +160,7 @@ export function createInboundApiStub(options = {}) {
             cfg,
             dispatcherOptions,
             replyOptions,
-            dispatchReplyFromConfig,
+            replyResolver,
           }) {
             calls.replyDispatchStarts.push({
               sessionKey: ctx?.SessionKey,
@@ -168,13 +168,8 @@ export function createInboundApiStub(options = {}) {
               messageSid: ctx?.MessageSid,
               cfg,
             });
-            if (typeof dispatchReplyFromConfig === 'function') {
-              await dispatchReplyFromConfig({
-                ctx,
-                cfg,
-                dispatcher: {},
-                replyOptions,
-              });
+            if (typeof replyResolver === 'function') {
+              await replyResolver(ctx, replyOptions, {});
             }
             if (typeof options.onReplyDispatchStart === 'function') {
               await options.onReplyDispatchStart({ ctx, dispatcherOptions, calls });

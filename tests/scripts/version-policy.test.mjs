@@ -63,8 +63,14 @@ test('release version policy rejects a skipped minor rollover', () => {
   assert.match(result.reason, /expected 0\.9\.0/);
 });
 
-test('release version policy rejects a major rollover when minor nine is full', () => {
-  const result = validateReleaseVersionPolicy('1.0.0', '0.9.9');
-  assert.equal(result.ok, false);
-  assert.match(result.reason, /without a major rollover/);
+test('release version policy requires a major rollover when minor nine is full', () => {
+  assert.deepEqual(validateReleaseVersionPolicy('1.0.0', '0.9.9'), {
+    ok: true,
+    mode: 'release',
+    version: '1.0.0',
+  });
+
+  const skipped = validateReleaseVersionPolicy('1.0.1', '0.9.9');
+  assert.equal(skipped.ok, false);
+  assert.match(skipped.reason, /expected 1.0.0/);
 });

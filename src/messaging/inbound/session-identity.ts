@@ -157,7 +157,10 @@ export function resolveBncrSceneName(
   let newest: { value: string; at: number } | null = null;
   for (const record of registry.values()) {
     if (String(record.sceneKey ?? '').trim() !== key) continue;
-    const value = String(kind === 'group' ? record.groupName : record.userName).trim();
+    const rawValue = kind === 'group' ? record.groupName : record.userName;
+    if (rawValue === undefined || rawValue === null) continue;
+    const value = String(rawValue).trim();
+    if (!value) continue;
     if (agent && String(record.agentId ?? '').trim() === agent && value) agentName = value;
     const at = Number.isFinite(record.lastSeenAt) ? record.lastSeenAt : 0;
     if (value && (!newest || at >= newest.at)) newest = { value, at };

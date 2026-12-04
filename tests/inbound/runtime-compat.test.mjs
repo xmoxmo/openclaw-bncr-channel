@@ -28,35 +28,33 @@ test('resolveBncrChannelInboundRuntime prefers runtime.channel.inbound when avai
   assert.equal(resolved.dispatchReply, dispatchReply);
 });
 
-test('resolveBncrChannelInboundRuntime falls back to legacy turn runtime', () => {
+test('resolveBncrChannelInboundRuntime ignores legacy turn runtime', () => {
   const buildContext = () => ({ ok: true });
   const run = () => 'ran';
   const runPrepared = () => 'prepared';
   const dispatchAssembled = () => 'dispatch';
-
-  const resolved = resolveBncrChannelInboundRuntime({
-    runtime: {
-      channel: {
-        inbound: {},
-        turn: {
-          buildContext,
-          run,
-          runPrepared,
-          dispatchAssembled,
+  assert.throws(
+    () =>
+      resolveBncrChannelInboundRuntime({
+        runtime: {
+          channel: {
+            inbound: {},
+            turn: {
+              buildContext,
+              run,
+              runPrepared,
+              dispatchAssembled,
+            },
+          },
         },
-      },
-    },
-  });
-
-  assert.equal(resolved.buildContext, buildContext);
-  assert.equal(resolved.run, run);
-  assert.equal(resolved.runPreparedReply, runPrepared);
-  assert.equal(resolved.dispatchReply, dispatchAssembled);
+      }),
+    /OpenClaw channel inbound runtime is unavailable/,
+  );
 });
 
 test('resolveBncrChannelInboundRuntime throws when neither inbound nor turn runtime exists', () => {
   assert.throws(
     () => resolveBncrChannelInboundRuntime({ runtime: { channel: {} } }),
-    /OpenClaw channel inbound runtime is unavailable/,
+    /expected runtime\.channel\.inbound\.buildContext and run/,
   );
 });

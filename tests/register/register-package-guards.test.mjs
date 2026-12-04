@@ -7,6 +7,7 @@ const BROAD_RUNTIME_BARRELS = [
   'openclaw/plugin-sdk/agent-runtime',
   'openclaw/plugin-sdk/conversation-runtime',
   'openclaw/plugin-sdk/media-runtime',
+  'openclaw/plugin-sdk/plugin-runtime',
   'openclaw/plugin-sdk/security-runtime',
 ];
 const CHANNEL_SDK_HELPER_IMPORTS = [
@@ -56,6 +57,18 @@ test('bncr keeps broad mutable host runtime integration behind local adapters', 
 
 test('bncr source does not call retired session-store APIs', () => {
   const retiredApis = ['patchSessionEntry', 'listSessionEntries', 'updateSessionStoreEntry'];
+  const violations = [];
+  for (const { name, source } of listSourceFiles()) {
+    for (const api of retiredApis) {
+      if (new RegExp(`\\b${api}\\b`).test(source)) violations.push(`${name}: ${api}`);
+    }
+  }
+
+  assert.deepEqual(violations, []);
+});
+
+test('bncr source does not call deprecated reply dispatch aliases', () => {
+  const retiredApis = ['dispatchReplyFromConfig'];
   const violations = [];
   for (const { name, source } of listSourceFiles()) {
     for (const api of retiredApis) {

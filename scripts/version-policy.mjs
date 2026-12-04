@@ -53,9 +53,17 @@ export const validateReleaseVersionPolicy = (version, latestVersion) => {
   }
 
   if (latestPatch === 9 && latestMinor === 9) {
+    const majorRollover = `${latestMajor + 1}.0.0`;
+    if (version !== majorRollover) {
+      return {
+        ok: false,
+        reason: `release version must be exactly one version step after ${latestVersion}: expected ${majorRollover}, got ${version}`,
+        version,
+      };
+    }
     return {
-      ok: false,
-      reason: `npm latest version has no legal next release without a major rollover: ${latestVersion}`,
+      ok: true,
+      mode: 'release',
       version,
     };
   }

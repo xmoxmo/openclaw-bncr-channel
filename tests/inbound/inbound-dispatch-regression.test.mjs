@@ -35,7 +35,9 @@ test('handleInbound async dispatch path reaches built inbound context instead of
       context: null,
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let attempt = 0; attempt < 50 && calls.builtContexts.length < 1; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
 
     assert.equal(responses.length, 1);
     assert.equal(responses[0].ok, true);

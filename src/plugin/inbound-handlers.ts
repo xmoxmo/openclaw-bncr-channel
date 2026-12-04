@@ -1,11 +1,11 @@
 import type { GatewayRequestHandlerOptions } from 'openclaw/plugin-sdk/core';
-import { runDetachedWebhookWork } from 'openclaw/plugin-sdk/webhook-request-guards';
 import { buildBncrDebugJsonMessage } from '../core/logging.ts';
 import type { BncrConnection, BncrRoute } from '../core/types.ts';
 import type { BncrConversationHistoryMap } from '../messaging/inbound/conversation-history.ts';
 import type { BncrOutboundReplayCache } from '../messaging/inbound/outbound-replay-cache.ts';
 import type { parseBncrInboundParams } from '../messaging/inbound/parse.ts';
 import type { ReplyPayloadInput } from '../messaging/outbound/reply-enqueue.ts';
+import { runBncrDetachedInboundWork } from '../openclaw/detached-turn-runtime.ts';
 import type {
   buildInboundResponsePayload,
   resolveInboundSessionContext,
@@ -300,7 +300,16 @@ export function createBncrInboundHandlers(runtime: Omit<BncrInboundHandlersRunti
       );
       runtime.flushOnInboundAccepted(accountId);
 
-      const runInboundDetached = runtime.runInboundDetached ?? runDetachedWebhookWork;
+      const runInboundDetached =
+        runtime.runInboundDetached ??
+        ((run) =>
+          runBncrDetachedInboundWork(
+            { resolveGatewayContext: context?.resolveGatewayContext },
+            run,
+            {
+              logInfo: runtime.logInfo,
+            },
+          ));
       // Ack-first handlers must run follow-up work on an independent admitted
       // root. Otherwise the host releases this request admission after respond,
       // and later native/agent queue submissions are mistaken for draining.
