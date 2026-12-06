@@ -1,0 +1,69 @@
+{
+  "package": {
+    "_id": "rn7a7y36tahe4cbxza2kk1njt587x9tv",
+    "artifact": {
+      "format": "tgz",
+      "kind": "npm-pack",
+      "npmFileCount": 231,
+      "npmIntegrity": "sha512-lh8UTPi00WFsYbDWEUusSu9WWmIeB0i6fQa9C/mouRNjHMaGt85EX0L0hQH1ArAjFmEO7yoYLjqs3Kv0dar4cw==",
+      "npmShasum": "5f586f8bb92e868d614ba0cce30abdae80c1de06",
+      "npmTarballName": "xmoxmo-bncr-1.0.0.tgz",
+      "npmUnpackedSize": 1984890,
+      "sha256": "e02bbc52a94d22cee2a7441a2aeddff0774dfd867ee00a5c00200e1dff09b6b4",
+      "size": 433285
+    },
+    "categories": [
+      "channels"
+    ],
+    "channel": "community",
+    "compatibility": {
+      "builtWithOpenClawVersion": "2026.10.10",
+      "minGatewayVersion": "2026.10.10",
+      "pluginApiRange": ">=2026.10.10",
+      "pluginSdkVersion": "2026.10.10"
+    },
+    "createdAt": 1780401123317,
+    "displayName": "Bncr",
+    "family": "code-plugin",
+    "icon": "/api/v1/skill-icons/230e93784d769209989fc9de7b3d9f91b7d131e7472a86670da78342d83e5602",
+    "isOfficial": false,
+    "latestReleaseId": "rd7fcrdx440p3end8v3b1tv4ws8kf27j",
+    "latestVersion": "1.0.0",
+    "name": "@xmoxmo/bncr",
+    "runtimeId": "bncr",
+    "scanStatus": "suspicious",
+    "stats": {
+      "downloads": 630,
+      "installs": 19,
+      "stars": 0,
+      "versions": 68
+    },
+    "summary": "OpenClaw 的 Bncr 频道插件，用于将 Bncr / 无界客户端接入 OpenClaw，实现消息收发、媒体传输和会话管理。",
+    "tags": {
+      "latest": "1.0.0"
+    },
+    "topics": [
+      "Bncr"
+    ],
+    "updatedAt": 1796383104270,
+    "verification": {
+      "hasProvenance": false,
+      "scanStatus": "suspicious",
+      "scope": "artifact-only",
+      "sourceCommit": "97e601fea6d4f129442b5c405a149efc1df10893",
+      "sourceRepo": "xmoxmo/openclaw-bncr-channel",
+      "sourceTag": "v1.0.0",
+      "summary": "Validated package structure and linked the release to source metadata.",
+      "tier": "source-linked"
+    }
+  },
+  "owner": {
+    "handle": "xmoxmo",
+    "displayName": "xmoxmo",
+    "image": "https://avatars.githubusercontent.com/u/112841961?v=4",
+    "official": false
+  },
+  "version": null,
+  "versions": null,
+  "file": null
+}
