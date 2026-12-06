@@ -188,6 +188,11 @@ export function createBncrBridgeOutboxFacade(runtime: {
   };
 
   const enqueueOutbound = (entry: OutboxEntry) => {
+    const accountId = runtime.normalizeAccountId(entry.accountId);
+    // Keep the queue entry canonical at its entry boundary. A missing account
+    // must still be delivered through the default account rather than being
+    // left with an empty identity for later routing and bookkeeping paths.
+    entry.accountId = accountId;
     runtime.logInfo(
       'outbound',
       buildBncrDebugJsonMessage(
@@ -201,12 +206,11 @@ export function createBncrBridgeOutboxFacade(runtime: {
       ),
       { debugOnly: true },
     );
-    const accountId = runtime.normalizeAccountId(entry.accountId);
     runtime.incrementCounter(runtime.outboundEnqueueCountByAccount, accountId);
     runtime.lastOutboundEnqueueAtByAccount.set(accountId, runtime.now());
     runtime.outbox.set(entry.messageId, entry);
     runtime.scheduleSave();
-    runtime.flushPushQueueBestEffort({ accountId: entry.accountId });
+    runtime.flushPushQueueBestEffort({ accountId });
   };
 
   const moveToDeadLetter = (entry: OutboxEntry, reason: string) => {
@@ -287,10 +291,15 @@ export function createBncrBridgeOutboxFacade(runtime: {
     enqueueOutbound,
     moveToDeadLetter,
     collectDue,
-    listRecentOutbound: (sessionKey: string) => {
-      const normalized = runtime.asString(sessionKey || '').trim();
+    listRecentOutbound: (sessionKey: string, accountId: string) => {
+      const normalizedSessionKey = runtime.asString(sessionKey || '').trim();
+      const normalizedAccountId = runtime.normalizeAccountId(accountId);
       return listReplayEntries()
-        .filter((entry) => entry.sessionKey === normalized)
+        .filter(
+          (entry) =>
+            entry.sessionKey === normalizedSessionKey &&
+            runtime.normalizeAccountId(entry.accountId) === normalizedAccountId,
+        )
         .sort((a, b) => b.createdAt - a.createdAt);
     },
     listRecentOutboundByAccount: (accountId: string) => {

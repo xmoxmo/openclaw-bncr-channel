@@ -28,7 +28,7 @@ export type BncrBridgeCallBridge = {
 };
 
 export type BncrBridgeCallRecentOutboundBridge = {
-  listRecentOutbound: (sessionKey: string) => BncrRecentOutboundEntry[];
+  listRecentOutbound: (sessionKey: string, accountId: string) => BncrRecentOutboundEntry[];
   listRecentOutboundByAccount: (accountId: string) => BncrRecentOutboundEntry[];
 };
 
@@ -130,7 +130,7 @@ export function createBncrBridgeCallBridge(runtime: {
       const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.floor(rawLimit)) : undefined;
       const recentBridge = runtime.getRecentOutboundBridge();
       const entries = sessionKey
-        ? recentBridge.listRecentOutbound(sessionKey)
+        ? recentBridge.listRecentOutbound(sessionKey, accountId)
         : recentBridge.listRecentOutboundByAccount(accountId);
       return {
         accountId,

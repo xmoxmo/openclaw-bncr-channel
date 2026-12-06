@@ -14,7 +14,8 @@ function makeRecentOutboundBridge() {
     status: 'acked',
   }));
   return {
-    listRecentOutbound: (sessionKey) => (sessionKey === 'session-1' ? entries : []),
+    listRecentOutbound: (sessionKey, accountId) =>
+      sessionKey === 'session-1' && accountId === 'Primary' ? entries : [],
     listRecentOutboundByAccount: (accountId) => (accountId === 'Primary' ? entries : []),
   };
 }
@@ -80,4 +81,47 @@ test('bridge call honors an explicit recent outbound query limit', async () => {
     result.result.entries.map((entry) => entry.messageId),
     ['recent-1', 'recent-2', 'recent-3'],
   );
+});
+
+test('bridge call scopes session-key lookups to the resolved account', async () => {
+  const calls = [];
+  const bridge = createBncrBridgeCallBridge({
+    defaultAccountId: 'Primary',
+    getStatusBridge: () => ({
+      getChannelSummary: async () => ({}),
+      getAccountRuntimeSnapshot: () => ({}),
+      getStatusHeadline: () => '',
+    }),
+    getDiagnosticsBridge: () => ({
+      diagnostics: async () => ({}),
+      deadLetterInspect: async () => ({}),
+      deadLetterPrune: async () => ({}),
+    }),
+    getRecentOutboundBridge: () => ({
+      listRecentOutbound: (sessionKey, accountId) => {
+        calls.push([sessionKey, accountId]);
+        return [];
+      },
+      listRecentOutboundByAccount: () => [],
+    }),
+    callClientRpc: async () => {
+      throw new Error('unexpected client RPC call');
+    },
+  });
+
+  const result = await bridge.call(
+    'bncr.outbound.recent',
+    { sessionKey: 'session-1', accountId: 'Secondary' },
+    'Primary',
+  );
+  const fallbackResult = await bridge.call('bncr.outbound.recent', {
+    sessionKey: 'session-1',
+  });
+
+  assert.equal(result.result.accountId, 'Primary');
+  assert.equal(fallbackResult.result.accountId, 'Primary');
+  assert.deepEqual(calls, [
+    ['session-1', 'Primary'],
+    ['session-1', 'Primary'],
+  ]);
 });

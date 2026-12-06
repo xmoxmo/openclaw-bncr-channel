@@ -48,7 +48,7 @@ export type BncrChannelPluginBridge = {
   ) => BncrVerifiedTarget;
   downloadHistoryMedia: (args: BncrHistoryMediaDownloadInput) => Promise<BncrHistoryMediaDownload>;
   rememberSessionRoute: (sessionKey: string, accountId: string, route: BncrRoute) => void;
-  listRecentOutbound: (sessionKey: string) => BncrRecentOutboundEntry[];
+  listRecentOutbound: (sessionKey: string, accountId: string) => BncrRecentOutboundEntry[];
   listRecentOutboundByAccount: (accountId: string) => BncrRecentOutboundEntry[];
   enqueueFromReply: (args: {
     accountId: string;
@@ -157,7 +157,8 @@ export function createBncrChannelPluginBridgeGroup(runtime: {
       getStatusBridge,
       getDiagnosticsBridge,
       getRecentOutboundBridge: () => ({
-        listRecentOutbound: (sessionKey) => bridge.listRecentOutbound(sessionKey),
+        listRecentOutbound: (sessionKey, accountId) =>
+          bridge.listRecentOutbound(sessionKey, accountId),
         listRecentOutboundByAccount: (accountId) => bridge.listRecentOutboundByAccount(accountId),
       }),
       callClientRpc: (method, args, accountId) => bridge.callClientRpc(method, args, accountId),

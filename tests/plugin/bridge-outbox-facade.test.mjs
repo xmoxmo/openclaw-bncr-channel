@@ -42,7 +42,7 @@ test('bridge outbox facade preserves enqueue, dead-letter, and due collection tr
 
   const facade = createBncrBridgeOutboxFacade({
     bridgeId: 'bridge-1',
-    normalizeAccountId: (accountId) => String(accountId || '').trim(),
+    normalizeAccountId: (accountId) => String(accountId || '').trim() || 'Primary',
     asString: (value, fallback = '') =>
       typeof value === 'string' ? value : value == null ? fallback : String(value),
     now: () => 10,
@@ -86,6 +86,12 @@ test('bridge outbox facade preserves enqueue, dead-letter, and due collection tr
   assert.equal(lastEnqueue.get('Primary'), 10);
   assert.deepEqual(flushes, [{ accountId: 'Primary' }]);
 
+  const missingAccount = makeEntry('m1-missing-account', '');
+  facade.enqueueOutbound(missingAccount);
+  assert.equal(missingAccount.accountId, 'Primary');
+  assert.deepEqual(flushes.at(-1), { accountId: 'Primary' });
+  outbox.delete(missingAccount.messageId);
+
   facade.recordOutboxPushSuccess({ entry: first, connIds: ['c1'], ownerConnId: 'c1' });
   assert.equal(lastOutboundByAccount.get('Primary'), 10);
   assert.equal(outboundReplayCache.size, 0);
@@ -96,11 +102,20 @@ test('bridge outbox facade preserves enqueue, dead-letter, and due collection tr
   assert.equal(conversationHistories.get('Primary:tgBot:10001')?.[0]?.messageId, 'm1');
   assert.equal(conversationHistories.get('Primary:tgBot:10001')?.[0]?.body, 'm1');
   assert.equal(conversationHistories.get('Primary:tgBot:10001')?.[0]?.role, 'assistant');
-  assert.equal(facade.listRecentOutbound('session-1')[0]?.messageId, 'm1');
+  facade.markRecentOutboundAcked(makeEntry('m2-secondary', 'Secondary'));
+  assert.deepEqual(
+    facade.listRecentOutbound('session-1', 'Primary').map((entry) => entry.messageId),
+    ['m1'],
+  );
+  assert.deepEqual(
+    facade.listRecentOutbound('session-1', 'Secondary').map((entry) => entry.messageId),
+    ['m2-secondary'],
+  );
+  assert.deepEqual(facade.listRecentOutbound('session-1', 'Missing'), []);
   assert.equal(facade.listRecentOutboundByAccount('Primary')[0]?.messageId, 'm1');
 
   outboundReplayCache.delete('Primary:tgBot:10001');
-  assert.deepEqual(facade.listRecentOutbound('session-1'), []);
+  assert.deepEqual(facade.listRecentOutbound('session-1', 'Primary'), []);
   assert.deepEqual(facade.listRecentOutboundByAccount('Primary'), []);
 
   outbox.delete('m1');

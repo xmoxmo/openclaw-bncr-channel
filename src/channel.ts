@@ -3518,8 +3518,8 @@ class BncrBridgeRuntime {
     return this.bridgeMediaFacade.enqueueFromReply(params);
   }
 
-  listRecentOutbound(sessionKey: string) {
-    return this.bridgeOutboxFacade.listRecentOutbound(sessionKey);
+  listRecentOutbound(sessionKey: string, accountId: string) {
+    return this.bridgeOutboxFacade.listRecentOutbound(sessionKey, accountId);
   }
 
   listRecentOutboundByAccount(accountId: string) {
