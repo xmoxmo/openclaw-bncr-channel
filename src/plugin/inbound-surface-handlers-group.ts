@@ -111,6 +111,14 @@ export function createBncrInboundSurfaceHandlersGroup(runtime: {
     trigger?: string;
     reason?: string;
   }) => void;
+  enqueuePersistentInbound?:
+    | ((args: { queueKey: string; accountId: string; payloadJson: string }) => {
+        ok: boolean;
+        duplicate?: boolean;
+        error?: string;
+        unavailable?: boolean;
+      })
+    | null;
   rememberSessionRoute: (sessionKey: string, accountId: string, route: BncrRoute) => void;
   enqueueFromReply: Parameters<typeof createBncrInboundHandlersComponent>[0]['enqueueFromReply'];
   setInboundActivity: (accountId: string, at: number) => void;
@@ -184,6 +192,7 @@ export function createBncrInboundSurfaceHandlersGroup(runtime: {
     prepareInboundAcceptance: runtime.prepareInboundAcceptance,
     logInboundSummary: runtime.logInboundSummary,
     flushPushQueueBestEffort: runtime.flushPushQueueBestEffort,
+    enqueuePersistentInbound: runtime.enqueuePersistentInbound,
     rememberSessionRoute: runtime.rememberSessionRoute,
     enqueueFromReply: runtime.enqueueFromReply,
     setInboundActivity: runtime.setInboundActivity,

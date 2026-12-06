@@ -84,6 +84,9 @@ function createRuntime(overrides = {}) {
       return 'public';
     },
     sceneRegistry: new Map(),
+    conversationHistories: new Map(),
+    conversationHistoryVersions: new Map(),
+    outboundReplayCache: new Map(),
     async prepareInboundAcceptance() {
       return {
         ok: true,
@@ -176,12 +179,20 @@ test('inbound accepted debug log summarizes message text instead of printing it 
   assert.equal(payload.textPreview.preview.endsWith('…'), true);
 });
 
-test('inbound handlers run post-ack dispatch through an independent work runner', async () => {
-  const detachedStarts = [];
-  const { runtime, calls } = createRuntime({
-    async runInboundDetached(run) {
-      detachedStarts.push(true);
-      await run();
+test('inbound handlers persist accepted work and defer dispatch to the queue worker', async () => {
+  const calls = { enqueued: [], flushed: [], dispatched: [] };
+  const historyShardQueue = { marker: 'queue-1' };
+  const { runtime } = createRuntime({
+    historyShardQueue,
+    enqueuePersistentInbound(args) {
+      calls.enqueued.push(args);
+      return { ok: true, duplicate: false };
+    },
+    flushOnInboundAccepted(accountId) {
+      calls.flushed.push(accountId);
+    },
+    async dispatchInbound(args) {
+      calls.dispatched.push(args);
     },
   });
   const handlers = createBncrInboundHandlers(runtime);
@@ -198,31 +209,88 @@ test('inbound handlers run post-ack dispatch through an independent work runner'
   await new Promise((resolve) => setTimeout(resolve, 0));
 
   assert.equal(responses.length, 1);
-  assert.equal(detachedStarts.length, 1);
-  assert.equal(calls.dispatched.length, 1);
+  assert.equal(responses[0][0], true);
+  assert.equal(responses[0][1].kind, 'accepted');
+  assert.deepEqual(calls.flushed, ['Primary']);
+  assert.equal(calls.enqueued.length, 1);
+  assert.equal(calls.enqueued[0].accountId, 'Primary');
+  assert.equal(calls.enqueued[0].queueKey, 'Primary|msg-1');
+  const queuedPayload = JSON.parse(calls.enqueued[0].payloadJson);
+  assert.equal(queuedPayload.canonicalAgentId, 'orion');
+  assert.equal(queuedPayload.cfg, undefined);
+  assert.equal(queuedPayload.sceneRegistry, undefined);
+  assert.equal(queuedPayload.conversationHistories, undefined);
+  assert.equal(queuedPayload.conversationHistoryVersions, undefined);
+  assert.equal(queuedPayload.outboundReplayCache, undefined);
+  assert.equal(queuedPayload.historyShardQueue, undefined);
+  assert.equal(queuedPayload.now, undefined);
+  assert.equal(calls.dispatched.length, 0);
 });
 
-test('inbound handlers pass the handler context to detached work', async () => {
-  const resolveGatewayContext = () => ({ marker: 'gateway-context' });
-  const detachedRuns = [];
+test('inbound handlers reject the ACK when persistent enqueue fails', async () => {
+  const calls = { flushed: [], dispatched: [] };
   const { runtime } = createRuntime({
-    async runInboundDetached(run) {
-      detachedRuns.push(run);
-      await run();
+    enqueuePersistentInbound() {
+      return { ok: false, error: 'sqlite unavailable' };
+    },
+    flushOnInboundAccepted(accountId) {
+      calls.flushed.push(accountId);
+    },
+    async dispatchInbound(args) {
+      calls.dispatched.push(args);
     },
   });
   const handlers = createBncrInboundHandlers(runtime);
+  const responses = [];
 
   await handlers.handleInbound({
     params: { leaseId: 'lease-1' },
-    respond() {},
+    respond(ok, payload) {
+      responses.push([ok, payload]);
+    },
     client: { connId: 'conn-1', clientId: 'client-1' },
-    context: { resolveGatewayContext },
+    context: null,
   });
-  await waitForCalls(() => detachedRuns);
+  await new Promise((resolve) => setTimeout(resolve, 0));
 
-  assert.equal(detachedRuns.length, 1);
-  assert.equal(typeof detachedRuns[0], 'function');
+  assert.equal(responses.length, 1);
+  assert.equal(responses[0][0], false);
+  assert.equal(responses[0][1].error, 'inbound persistence failed');
+  assert.deepEqual(calls.flushed, []);
+  assert.deepEqual(calls.dispatched, []);
+});
+
+test('inbound handlers fall back when the persistent queue is unavailable', async () => {
+  const calls = { flushed: [], dispatched: [] };
+  const { runtime } = createRuntime({
+    enqueuePersistentInbound() {
+      return { ok: false, unavailable: true, error: 'sqlite inbound queue unavailable' };
+    },
+    flushOnInboundAccepted(accountId) {
+      calls.flushed.push(accountId);
+    },
+    async dispatchInbound(args) {
+      calls.dispatched.push(args);
+    },
+  });
+  const handlers = createBncrInboundHandlers(runtime);
+  const responses = [];
+
+  await handlers.handleInbound({
+    params: { leaseId: 'lease-1' },
+    respond(ok, payload) {
+      responses.push([ok, payload]);
+    },
+    client: { connId: 'conn-1', clientId: 'client-1' },
+    context: null,
+  });
+  await waitForCalls(() => calls.dispatched);
+
+  assert.equal(responses.length, 1);
+  assert.equal(responses[0][0], true);
+  assert.equal(responses[0][1].kind, 'accepted');
+  assert.deepEqual(calls.flushed, ['Primary']);
+  assert.equal(calls.dispatched.length, 1);
 });
 
 test('inbound handlers short-circuit stale events before acceptance', async () => {

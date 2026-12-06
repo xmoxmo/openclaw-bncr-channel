@@ -141,6 +141,14 @@ export type BncrInboundHandlersRuntime = {
   }) => Promise<void>;
   respond: GatewayRequestHandlerOptions['respond'];
   flushOnInboundAccepted: (accountId: string) => void;
+  enqueuePersistentInbound?:
+    | ((args: { queueKey: string; accountId: string; payloadJson: string }) => {
+        ok: boolean;
+        duplicate?: boolean;
+        error?: string;
+        unavailable?: boolean;
+      })
+    | null;
   dispatchInbound: (args: {
     cfg: BncrChannelConfigRoot;
     parsed: ParsedInboundParams;
@@ -157,7 +165,6 @@ export type BncrInboundHandlersRuntime = {
     defaultPublicAgentId: string;
     now: () => number;
   }) => Promise<unknown>;
-  runInboundDetached?: (run: () => Promise<unknown>) => Promise<unknown>;
 };
 
 export function createBncrInboundHandlers(runtime: Omit<BncrInboundHandlersRuntime, 'respond'>) {
@@ -288,6 +295,89 @@ export function createBncrInboundHandlers(runtime: Omit<BncrInboundHandlersRunti
         hasMedia,
       });
 
+      const enqueuePersistentInbound = runtime.enqueuePersistentInbound;
+      if (enqueuePersistentInbound) {
+        const queueKey = parsed.dedupKey || `${accountId}|${msgId || 'no-msg-id'}`;
+        let enqueued: ReturnType<
+          NonNullable<Omit<BncrInboundHandlersRuntime, 'respond'>['enqueuePersistentInbound']>
+        >;
+        try {
+          const rawPayload = {
+            parsed,
+            canonicalAgentId,
+            resolvedAgentId,
+            shouldDispatch,
+            shouldAccumulate,
+            defaultAdminAgentId,
+            defaultPublicAgentId: runtime.defaultPublicAgentId({
+              cfg,
+              fallbackAgentId: defaultAdminAgentId,
+            }),
+          };
+          enqueued = enqueuePersistentInbound({
+            queueKey,
+            accountId,
+            payloadJson: JSON.stringify(rawPayload),
+          });
+        } catch (error) {
+          runtime.logError('inbound', `persistent enqueue failed: ${String(error)}`, {
+            debugOnly: true,
+          });
+          respond(false, {
+            error: 'inbound persistence failed',
+            accountId,
+            msgId: msgId ?? null,
+          });
+          return;
+        }
+        if (enqueued.unavailable === true) {
+          runtime.logInfo(
+            'inbound',
+            'persistent enqueue unavailable; using ack-first fallback|accountId=' +
+              accountId +
+              '|msgId=' +
+              (msgId ?? '-'),
+            { debugOnly: true },
+          );
+        } else {
+          if (!enqueued.ok) {
+            runtime.logInfo(
+              'inbound',
+              'persistent enqueue rejected: ' + String(enqueued.error || 'unknown'),
+              { debugOnly: true },
+            );
+            respond(false, {
+              error: 'inbound persistence failed',
+              accountId,
+              msgId: msgId ?? null,
+            });
+            return;
+          }
+          runtime.logInfo(
+            'inbound',
+            'persistent enqueue ok|accountId=' +
+              accountId +
+              '|msgId=' +
+              String(msgId ?? '-') +
+              '|duplicate=' +
+              (enqueued.duplicate === true),
+            { debugOnly: true },
+          );
+          respond(
+            true,
+            runtime.buildInboundResponsePayload({
+              kind: 'accepted',
+              accountId,
+              sessionKey,
+              msgId: msgId ?? null,
+              taskKey: extracted.taskKey ?? null,
+            }),
+          );
+          runtime.flushOnInboundAccepted(accountId);
+          return;
+        }
+      }
+
       respond(
         true,
         runtime.buildInboundResponsePayload({
@@ -300,40 +390,33 @@ export function createBncrInboundHandlers(runtime: Omit<BncrInboundHandlersRunti
       );
       runtime.flushOnInboundAccepted(accountId);
 
-      const runInboundDetached =
-        runtime.runInboundDetached ??
-        ((run) =>
-          runBncrDetachedInboundWork(
-            { resolveGatewayContext: context?.resolveGatewayContext },
-            run,
-            {
-              logInfo: runtime.logInfo,
-            },
-          ));
       // Ack-first handlers must run follow-up work on an independent admitted
       // root. Otherwise the host releases this request admission after respond,
       // and later native/agent queue submissions are mistaken for draining.
-      void runInboundDetached(async () => {
-        await runtime.dispatchInbound({
-          cfg,
-          parsed,
-          canonicalAgentId,
-          resolvedAgentId,
-          shouldDispatch,
-          shouldAccumulate,
-          sceneRegistry: runtime.sceneRegistry,
-          conversationHistories: runtime.conversationHistories,
-          conversationHistoryVersions: runtime.conversationHistoryVersions,
-          outboundReplayCache: runtime.outboundReplayCache,
-          historyShardQueue: runtime.historyShardQueue,
-          defaultAdminAgentId,
-          defaultPublicAgentId: runtime.defaultPublicAgentId({
+      void runBncrDetachedInboundWork(
+        { resolveGatewayContext: context?.resolveGatewayContext },
+        async () => {
+          await runtime.dispatchInbound({
             cfg,
-            fallbackAgentId: defaultAdminAgentId,
-          }),
-          now: runtime.now,
-        });
-      }).catch((err) => {
+            parsed,
+            canonicalAgentId,
+            resolvedAgentId,
+            shouldDispatch,
+            shouldAccumulate,
+            sceneRegistry: runtime.sceneRegistry,
+            conversationHistories: runtime.conversationHistories,
+            conversationHistoryVersions: runtime.conversationHistoryVersions,
+            outboundReplayCache: runtime.outboundReplayCache,
+            historyShardQueue: runtime.historyShardQueue,
+            defaultAdminAgentId,
+            defaultPublicAgentId: runtime.defaultPublicAgentId({
+              cfg,
+              fallbackAgentId: defaultAdminAgentId,
+            }),
+            now: runtime.now,
+          });
+        },
+      ).catch((err) => {
         runtime.logError('inbound', `process failed: ${String(err)}`, { debugOnly: true });
       });
     },

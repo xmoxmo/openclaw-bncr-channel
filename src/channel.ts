@@ -55,7 +55,10 @@ import {
   clearConversationHistorySerialLocks,
   readConversationHistorySerialHistoryKeys,
 } from './messaging/inbound/conversation-history-serial.ts';
-import { dispatchBncrOutboundHistoryFlush } from './messaging/inbound/dispatch.ts';
+import {
+  dispatchBncrInbound,
+  dispatchBncrOutboundHistoryFlush,
+} from './messaging/inbound/dispatch.ts';
 import {
   BNCR_HISTORY_SHARD_PAYLOAD_VERSION,
   type BncrHistoryShardDispatchPayload,
@@ -95,6 +98,7 @@ import {
   getOpenClawRuntimeConfig,
   getOpenClawRuntimeConfigOrDefault,
 } from './openclaw/config-runtime.ts';
+import { runBncrDetachedInboundWork } from './openclaw/detached-turn-runtime.ts';
 import { configureBncrInboundSessionRuntime } from './openclaw/inbound-session-runtime.ts';
 import { resolveBncrMediaMaxBytes } from './openclaw/media-limit-runtime.ts';
 import type { OpenClawLoadedMedia } from './openclaw/media-runtime.ts';
@@ -166,6 +170,9 @@ import {
   FILE_TRANSFER_TERMINAL_KEEP_MS,
   HISTORY_SHARD_WORKER_BATCH_LIMIT,
   HISTORY_SHARD_WORKER_INTERVAL_MS,
+  INBOUND_QUEUE_BUSY_RETRY_DELAY_MS,
+  INBOUND_QUEUE_WORKER_BATCH_LIMIT,
+  INBOUND_QUEUE_WORKER_INTERVAL_MS,
   MAX_ACCOUNT_ACTIVITY_ENTRIES,
   MAX_DEAD_LETTER_ENTRIES,
   MAX_EARLY_FILE_ACKS,
@@ -447,6 +454,9 @@ class BncrBridgeRuntime {
   private pushTimer: NodeJS.Timeout | null = null;
   private historyShardWorkerTimer: NodeJS.Timeout | null = null;
   private historyShardWorkerRunning = false;
+  private inboundQueueWorkerTimer: NodeJS.Timeout | null = null;
+  private inboundQueueWorkerRunning = false;
+  private inboundQueueWorkerAccounts = new Set<string>();
   private pushDrainRunningAccounts = new Set<string>();
   private pushDrainRunningSinceByAccount = new Map<string, number>();
   private pushDrainStuckWarnedAtByAccount = new Map<string, number>();
@@ -472,6 +482,35 @@ class BncrBridgeRuntime {
     }
   >();
   private gatewayContext: GatewayRequestHandlerOptions['context'] | null = null;
+  private dispatchOutboundHistoryFlush = dispatchBncrOutboundHistoryFlush;
+  private processHistoryShardSlot = processBncrHistoryShardSlot;
+
+  // Post-ACK work must not inherit the gateway request root. OpenClaw 12.3
+  // releases that root as soon as the handler responds, so any later
+  // agent/native-queue submission must enter through a detached admitted root.
+  private runBackgroundDetached(run: () => Promise<unknown>): Promise<unknown> {
+    return runBncrDetachedInboundWork(this.gatewayContext, run, {
+      logInfo: (scope, message, options) => this.logInfo(scope, message, options),
+    });
+  }
+
+  // Test seam only: keeps post-ack admission assertions independent from the
+  // heavyweight dispatch payload and history shard state machines.
+  setPostAckAdmissionTestHooks(hooks: {
+    dispatchOutboundHistoryFlush?: typeof dispatchBncrOutboundHistoryFlush;
+    processHistoryShardSlot?: typeof processBncrHistoryShardSlot;
+    dispatchInbound?: (args: unknown) => Promise<unknown>;
+  }) {
+    if (hooks.dispatchOutboundHistoryFlush) {
+      this.dispatchOutboundHistoryFlush = hooks.dispatchOutboundHistoryFlush;
+    }
+    if (hooks.processHistoryShardSlot) {
+      this.processHistoryShardSlot = hooks.processHistoryShardSlot;
+    }
+    if (hooks.dispatchInbound) {
+      this.dispatchPersistentInbound = hooks.dispatchInbound;
+    }
+  }
 
   // File transfer runtime ----------------------------------------------------
   // 文件互传状态（V1：尽力而为，重连不续传）
@@ -1011,6 +1050,7 @@ class BncrBridgeRuntime {
         return false;
       }
       this.startHistoryShardWorker();
+      this.startInboundQueueWorker();
       this.serviceStarted = true;
       return true;
     } catch (error) {
@@ -1043,6 +1083,7 @@ class BncrBridgeRuntime {
   private cleanupRuntimeWaitersAndTimers(reason: string) {
     this.serviceStarted = false;
     this.stopHistoryShardWorker(reason);
+    this.stopInboundQueueWorker(reason);
     this.clientRpcRuntime.shutdown();
     for (const state of this.fileRecvTransfers.values()) {
       try {
@@ -1293,6 +1334,7 @@ class BncrBridgeRuntime {
     await this.stateStore.recoverInFlightHistoryShards(activeHistoryKeys, {
       includeForeignOwners: true,
     });
+    await this.stateStore.inboundQueue.recoverInFlight();
     await this.stateStore.loadState(activeHistoryKeys);
   }
 
@@ -1340,27 +1382,158 @@ class BncrBridgeRuntime {
     }
   }
 
+  private startInboundQueueWorker() {
+    if (this.inboundQueueWorkerTimer) {
+      clearInterval(this.inboundQueueWorkerTimer);
+      this.inboundQueueWorkerTimer = null;
+    }
+    if (this.stopped) return;
+    this.inboundQueueWorkerTimer = setInterval(() => {
+      void this.tickInboundQueueWorker();
+    }, INBOUND_QUEUE_WORKER_INTERVAL_MS);
+    this.inboundQueueWorkerTimer.unref?.();
+  }
+
+  private stopInboundQueueWorker(reason: string) {
+    if (this.inboundQueueWorkerTimer) {
+      clearInterval(this.inboundQueueWorkerTimer);
+      this.inboundQueueWorkerTimer = null;
+    }
+    this.logInfo(
+      'inbound-queue',
+      `inbound queue worker stopped|bridge=${this.bridgeId}|reason=${reason}`,
+      { debugOnly: true },
+    );
+  }
+
+  private async dispatchPersistentInbound(args: unknown): Promise<unknown> {
+    const payload = args as {
+      cfg?: BncrChannelConfigRoot;
+      parsed?: Parameters<typeof dispatchBncrInbound>[0]['parsed'];
+      canonicalAgentId?: string;
+      resolvedAgentId?: string;
+      shouldDispatch?: boolean;
+      shouldAccumulate?: boolean;
+      defaultAdminAgentId?: string;
+      defaultPublicAgentId?: string;
+    };
+    const cfg = payload.cfg ?? getOpenClawRuntimeConfig(this.api);
+    return await dispatchBncrInbound({
+      api: this.api,
+      channelId: CHANNEL_ID,
+      cfg,
+      parsed: payload.parsed as Parameters<typeof dispatchBncrInbound>[0]['parsed'],
+      canonicalAgentId: payload.canonicalAgentId ?? this.servingAgentId(),
+      resolvedAgentId: payload.resolvedAgentId,
+      shouldDispatch: payload.shouldDispatch,
+      shouldAccumulate: payload.shouldAccumulate,
+      sceneRegistry: this.sceneRegistry,
+      conversationHistories: this.conversationHistories,
+      conversationHistoryVersions: this.conversationHistoryVersions,
+      outboundReplayCache: this.outboundReplayCache,
+      historyShardQueue: this.stateStore.historyShardQueue,
+      defaultAdminAgentId: payload.defaultAdminAgentId ?? this.servingAgentId(),
+      defaultPublicAgentId:
+        payload.defaultPublicAgentId ??
+        this.defaultPublicAgentId({ cfg, fallbackAgentId: this.servingAgentId() }),
+      now,
+      rememberSessionRoute: (sessionKey, accountId, route) =>
+        this.rememberSessionRoute(sessionKey, accountId, route),
+      enqueueFromReply: (args) => this.enqueueFromReply(args),
+      setInboundActivity: (accountId, at) => {
+        this.lastInboundByAccount.set(accountId, at);
+        this.markActivity(accountId, at);
+      },
+      scheduleSave: () => this.scheduleSave(),
+    });
+  }
+
+  private isRetryableInboundQueueError(error: unknown): boolean {
+    const name = error instanceof Error ? error.name : '';
+    const message = error instanceof Error ? error.message : String(error);
+    return (
+      name === 'GatewayDrainingError' ||
+      /gateway (?:is )?(?:temporarily )?(?:unavailable|restarting|paused|draining|shutting down)/i.test(
+        message,
+      )
+    );
+  }
+
+  private async tickInboundQueueWorker(): Promise<void> {
+    if (this.inboundQueueWorkerRunning || this.stopped) return;
+    this.inboundQueueWorkerRunning = true;
+    const owner = `${this.bridgeId}:${Date.now()}:${Math.random().toString(16).slice(2, 8)}`;
+    try {
+      for (let i = 0; i < INBOUND_QUEUE_WORKER_BATCH_LIMIT; i += 1) {
+        const row = this.stateStore.inboundQueue.claimNext(
+          owner,
+          Array.from(this.inboundQueueWorkerAccounts),
+        );
+        if (!row) break;
+        this.inboundQueueWorkerAccounts.add(row.accountId);
+        try {
+          let payload: unknown;
+          try {
+            payload = JSON.parse(row.payloadJson);
+          } catch (error) {
+            this.stateStore.inboundQueue.markFailed(row.id, error, owner);
+            continue;
+          }
+          this.stateStore.inboundQueue.markProcessing(row.id, owner);
+          await this.runBackgroundDetached(() => this.dispatchPersistentInbound(payload));
+          this.stateStore.inboundQueue.markCompleted(row.id, owner);
+          this.logInfo('inbound-queue', `completed|id=${row.id}|accountId=${row.accountId}`, {
+            debugOnly: true,
+          });
+        } catch (error) {
+          if (this.isRetryableInboundQueueError(error)) {
+            this.stateStore.inboundQueue.defer(
+              row.id,
+              INBOUND_QUEUE_BUSY_RETRY_DELAY_MS,
+              error,
+              owner,
+            );
+          } else {
+            const result = this.stateStore.inboundQueue.markFailed(row.id, error, owner);
+            this.logWarn(
+              'inbound-queue',
+              `failed|id=${row.id}|accountId=${row.accountId}|attempts=${result.attempts}|terminal=${result.terminal}|error=${String(error)}`,
+            );
+          }
+        } finally {
+          this.inboundQueueWorkerAccounts.delete(row.accountId);
+        }
+      }
+    } catch (error) {
+      this.logWarn('inbound-queue', `worker tick failed: ${String(error)}`);
+    } finally {
+      this.inboundQueueWorkerRunning = false;
+    }
+  }
+
   private async processHistoryShard(shard: BncrHistoryShardRow) {
     const cfg = getOpenClawRuntimeConfig(this.api);
-    await processBncrHistoryShardSlot({
-      shard,
-      historyShardQueue: this.stateStore.historyShardQueue,
-      conversationHistories: this.conversationHistories,
-      outboundReplayCache: this.outboundReplayCache,
-      runDispatch: (payload: BncrHistoryShardDispatchPayload) =>
-        runBncrInboundReplyDispatch({
-          api: this.api,
-          channelId: CHANNEL_ID,
-          cfg,
-          ...payload,
-          setInboundActivity: (accountId, at) => {
-            this.lastInboundByAccount.set(accountId, at);
-            this.markActivity(accountId, at);
-          },
-          scheduleSave: () => this.scheduleSave(),
-          enqueueFromReply: (args) => this.enqueueFromReply(args),
-        }),
-    });
+    await this.runBackgroundDetached(() =>
+      this.processHistoryShardSlot({
+        shard,
+        historyShardQueue: this.stateStore.historyShardQueue,
+        conversationHistories: this.conversationHistories,
+        outboundReplayCache: this.outboundReplayCache,
+        runDispatch: (payload: BncrHistoryShardDispatchPayload) =>
+          runBncrInboundReplyDispatch({
+            api: this.api,
+            channelId: CHANNEL_ID,
+            cfg,
+            ...payload,
+            setInboundActivity: (accountId, at) => {
+              this.lastInboundByAccount.set(accountId, at);
+              this.markActivity(accountId, at);
+            },
+            scheduleSave: () => this.scheduleSave(),
+            enqueueFromReply: (args) => this.enqueueFromReply(args),
+          }),
+      }),
+    );
   }
 
   private resolveMessageAck(messageId: string, result: 'acked' | 'timeout' = 'acked') {
@@ -3360,30 +3533,32 @@ class BncrBridgeRuntime {
   private flushConversationHistoryFromOutbound(entry: OutboxEntry, historyVersion?: number) {
     const cfg = getOpenClawRuntimeConfig(this.api);
     const canonicalAgentId = this.servingAgentId();
-    void dispatchBncrOutboundHistoryFlush({
-      api: this.api,
-      channelId: CHANNEL_ID,
-      cfg,
-      entry,
-      ...(historyVersion !== undefined ? { historyVersion } : {}),
-      canonicalAgentId,
-      sceneRegistry: this.sceneRegistry,
-      conversationHistories: this.conversationHistories,
-      conversationHistoryVersions: this.conversationHistoryVersions,
-      outboundReplayCache: this.outboundReplayCache,
-      historyShardQueue: this.stateStore.historyShardQueue,
-      defaultAdminAgentId: canonicalAgentId,
-      defaultPublicAgentId: this.defaultPublicAgentId({ cfg, fallbackAgentId: canonicalAgentId }),
-      now,
-      rememberSessionRoute: (sessionKey, accountId, route) =>
-        this.rememberSessionRoute(sessionKey, accountId, route),
-      enqueueFromReply: (args) => this.enqueueFromReply(args),
-      setInboundActivity: (accountId, at) => {
-        this.lastInboundByAccount.set(accountId, at);
-        this.markActivity(accountId, at);
-      },
-      scheduleSave: () => this.scheduleSave(),
-    }).catch((err) => {
+    void this.runBackgroundDetached(() =>
+      this.dispatchOutboundHistoryFlush({
+        api: this.api,
+        channelId: CHANNEL_ID,
+        cfg,
+        entry,
+        ...(historyVersion !== undefined ? { historyVersion } : {}),
+        canonicalAgentId,
+        sceneRegistry: this.sceneRegistry,
+        conversationHistories: this.conversationHistories,
+        conversationHistoryVersions: this.conversationHistoryVersions,
+        outboundReplayCache: this.outboundReplayCache,
+        historyShardQueue: this.stateStore.historyShardQueue,
+        defaultAdminAgentId: canonicalAgentId,
+        defaultPublicAgentId: this.defaultPublicAgentId({ cfg, fallbackAgentId: canonicalAgentId }),
+        now,
+        rememberSessionRoute: (sessionKey, accountId, route) =>
+          this.rememberSessionRoute(sessionKey, accountId, route),
+        enqueueFromReply: (args) => this.enqueueFromReply(args),
+        setInboundActivity: (accountId, at) => {
+          this.lastInboundByAccount.set(accountId, at);
+          this.markActivity(accountId, at);
+        },
+        scheduleSave: () => this.scheduleSave(),
+      }),
+    ).catch((err) => {
       this.logWarn('inbound', `outbound history flush failed: ${String(err)}`);
     });
   }
@@ -3523,6 +3698,17 @@ class BncrBridgeRuntime {
       prepareInboundAcceptance: (args) => this.prepareInboundAcceptance(args),
       logInboundSummary: (args) => this.logInboundSummary(args),
       flushPushQueueBestEffort: (args) => this.flushPushQueueBestEffort(args),
+      enqueuePersistentInbound: (args) => {
+        // Runtime wiring is built before startService opens SQLite, so the
+        // queue must be checked per request instead of once at construction.
+        if (!this.stateStore.isInboundQueueReady()) {
+          return { ok: false, unavailable: true, error: 'sqlite inbound queue unavailable' };
+        }
+        const result = this.stateStore.inboundQueue.enqueue(args);
+        return result
+          ? { ok: true, duplicate: result.duplicate }
+          : { ok: false, unavailable: true, error: 'sqlite inbound queue unavailable' };
+      },
       rememberSessionRoute: (sessionKey, accountId, route) =>
         this.rememberSessionRoute(sessionKey, accountId, route),
       enqueueFromReply: (args: Parameters<BncrBridgeRuntime['enqueueFromReply']>[0]) =>

@@ -99,6 +99,48 @@ export type BncrHistoryShardFailureResult = {
   terminal: boolean;
 };
 
+export type BncrInboundQueueCreateInput = {
+  queueKey: string;
+  accountId: string;
+  payloadJson: string;
+};
+
+export type BncrInboundQueueCreateResult = {
+  id: number;
+  created: boolean;
+  duplicate: boolean;
+};
+
+export type BncrInboundQueueRow = {
+  id: number;
+  queueKey: string;
+  accountId: string;
+  status: string;
+  attempts: number;
+  payloadJson: string;
+  lastError: string | null;
+  nextAttemptAt: number | null;
+  owner: string | null;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type BncrInboundQueueFailureResult = {
+  attempts: number;
+  terminal: boolean;
+};
+
+export type BncrInboundQueue = {
+  enqueue: (input: BncrInboundQueueCreateInput) => BncrInboundQueueCreateResult | null;
+  claimNext: (owner?: string, skipAccounts?: readonly string[]) => BncrInboundQueueRow | null;
+  markProcessing: (id: number, owner?: string) => boolean;
+  markFailed: (id: number, error: unknown, owner?: string) => BncrInboundQueueFailureResult;
+  defer: (id: number, delayMs: number, error: unknown, owner?: string) => boolean;
+  markCompleted: (id: number, owner?: string) => boolean;
+  recoverInFlight: (owner?: string) => number | Promise<number>;
+  list: () => BncrInboundQueueRow[];
+};
+
 export type BncrHistoryShardQueue = {
   createHistoryShard: (input: BncrHistoryShardCreateInput) => BncrHistoryShardCreateResult | null;
   claimNextHistoryShard: (owner?: string) => BncrHistoryShardRow | null;
@@ -184,6 +226,7 @@ export type BncrSqliteStateDatabase = {
   ) => BncrHistoryShardRow | null;
   cleanupCompletedHistoryShards: () => number;
   listHistoryShards: () => BncrHistoryShardRow[];
+  inboundQueue: BncrInboundQueue;
 };
 
 type Migration = {
@@ -523,6 +566,35 @@ ALTER TABLE scenes ADD COLUMN custom_name TEXT;
 ALTER TABLE scenes ADD COLUMN category TEXT;
 `,
   },
+  {
+    version: 9,
+    name: 'bncr-persistent-inbound-queue',
+    up: `
+CREATE TABLE inbound_queue (
+  id INTEGER PRIMARY KEY,
+  queue_key TEXT NOT NULL UNIQUE,
+  account_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued' CHECK (
+    status IN ('queued','claimed','processing','completed','dead')
+  ),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  payload_json TEXT NOT NULL,
+  last_error TEXT,
+  next_attempt_at INTEGER,
+  claim_owner TEXT,
+  claimed_at INTEGER,
+  lease_expires_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  completed_at INTEGER
+);
+
+CREATE INDEX idx_inbound_queue_ready
+  ON inbound_queue(status, account_id, next_attempt_at, id);
+CREATE INDEX idx_inbound_queue_account
+  ON inbound_queue(account_id, created_at, id);
+`,
+  },
 ];
 
 const HISTORY_SHARD_LEASE_MS = 5 * 60 * 1000;
@@ -530,6 +602,10 @@ const HISTORY_SHARD_MAX_ATTEMPTS = 8;
 const HISTORY_SHARD_RETRY_BASE_MS = 5_000;
 const HISTORY_SHARD_RETRY_MAX_MS = 5 * 60 * 1000;
 const HISTORY_CONSUMED_TOMBSTONE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const INBOUND_QUEUE_LEASE_MS = 5 * 60 * 1000;
+const INBOUND_QUEUE_MAX_ATTEMPTS = 8;
+const INBOUND_QUEUE_RETRY_BASE_MS = 2_000;
+const INBOUND_QUEUE_RETRY_MAX_MS = 5 * 60 * 1000;
 
 /**
  * Startup integrity-class failure: open failure, quick_check, foreign-key violations, or
@@ -2482,7 +2558,9 @@ export function createBncrSqliteStateDatabase(
       runWriteTransaction(connection, () => {
         normalizeLegacyAliasAccountIds(connection);
       });
-      if (options.storeMode) setMeta('store_mode', options.storeMode);
+      // The initial store_mode is persisted by the caller after the database
+      // handle is fully constructed. Writing it here would bypass the later
+      // cutover check that decides whether legacy JSON still needs importing.
       break;
     } catch (error) {
       if (liveConnection) {
@@ -3129,6 +3207,291 @@ export function createBncrSqliteStateDatabase(
     }));
   }
 
+  function parseInboundQueueRow(row: {
+    id: number | bigint;
+    queue_key: string;
+    account_id: string;
+    status: string;
+    attempts: number;
+    payload_json: string;
+    last_error: string | null;
+    next_attempt_at: number | null;
+    claim_owner: string | null;
+    created_at: number;
+    updated_at: number;
+  }): BncrInboundQueueRow {
+    return {
+      id: Number(row.id),
+      queueKey: row.queue_key,
+      accountId: row.account_id,
+      status: row.status,
+      attempts: Number(row.attempts),
+      payloadJson: row.payload_json,
+      lastError: row.last_error,
+      nextAttemptAt: row.next_attempt_at,
+      owner: row.claim_owner,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  function enqueueInbound(input: BncrInboundQueueCreateInput): BncrInboundQueueCreateResult | null {
+    const mode = getStoreMode();
+    assertWritable(mode);
+    const queueKey = String(input.queueKey || '').trim();
+    const accountId = String(input.accountId || '').trim();
+    const payloadJson = String(input.payloadJson || '');
+    if (!queueKey || !accountId || !payloadJson) return null;
+    const timestamp = now();
+    return runWriteTransaction(db, () => {
+      const existing = db
+        .prepare('SELECT id, status FROM inbound_queue WHERE queue_key = ?')
+        .get(queueKey) as { id: number; status: string } | undefined;
+      if (existing) {
+        return {
+          id: Number(existing.id),
+          created: false,
+          duplicate: existing.status !== 'dead',
+        };
+      }
+      const result = db
+        .prepare(
+          `INSERT INTO inbound_queue (
+             queue_key, account_id, status, payload_json, created_at, updated_at
+           ) VALUES (?, ?, 'queued', ?, ?, ?)`,
+        )
+        .run(queueKey, accountId, payloadJson, timestamp, timestamp);
+      return {
+        id: Number(result.lastInsertRowid),
+        created: true,
+        duplicate: false,
+      };
+    });
+  }
+
+  function claimNextInbound(
+    owner = 'bncr-node',
+    skipAccounts: readonly string[] = [],
+  ): BncrInboundQueueRow | null {
+    const timestamp = now();
+    const accounts = Array.from(
+      new Set(skipAccounts.map((value) => String(value || '').trim()).filter(Boolean)),
+    );
+    const accountCondition =
+      accounts.length > 0 ? ` AND account_id NOT IN (${accounts.map(() => '?').join(', ')})` : '';
+    return runWriteTransaction(db, () => {
+      db.prepare(
+        `UPDATE inbound_queue
+         SET status = 'queued',
+             last_error = 'stale lease recovered',
+             claim_owner = NULL,
+             claimed_at = NULL,
+             lease_expires_at = NULL,
+             next_attempt_at = NULL,
+             updated_at = ?
+         WHERE status IN ('claimed','processing')
+           AND lease_expires_at IS NOT NULL
+           AND lease_expires_at < ?`,
+      ).run(timestamp, timestamp);
+      const row = db
+        .prepare(
+          `SELECT id, queue_key, account_id, status, attempts, payload_json,
+                  last_error, next_attempt_at, claim_owner, created_at, updated_at
+           FROM inbound_queue
+           WHERE status = 'queued'
+             AND attempts < ?
+             AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+             AND (claim_owner IS NULL OR claim_owner = ?)${accountCondition}
+           ORDER BY created_at ASC, id ASC
+           LIMIT 1`,
+        )
+        .get(INBOUND_QUEUE_MAX_ATTEMPTS, timestamp, owner, ...accounts) as
+        | Parameters<typeof parseInboundQueueRow>[0]
+        | undefined;
+      if (!row) return null;
+      const result = db
+        .prepare(
+          `UPDATE inbound_queue
+           SET status = 'claimed',
+               claim_owner = ?,
+               claimed_at = ?,
+               lease_expires_at = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'queued'`,
+        )
+        .run(owner, timestamp, timestamp + INBOUND_QUEUE_LEASE_MS, timestamp, row.id);
+      if (Number(result.changes) === 0) return null;
+      return {
+        ...parseInboundQueueRow(row),
+        status: 'claimed',
+        owner,
+      };
+    });
+  }
+
+  function markInboundProcessing(id: number, owner?: string): boolean {
+    const timestamp = now();
+    const ownerCondition = owner ? ' AND claim_owner = ?' : '';
+    return runWriteTransaction(db, () => {
+      const result = db
+        .prepare(
+          `UPDATE inbound_queue
+           SET status = 'processing',
+               lease_expires_at = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'claimed'${ownerCondition}`,
+        )
+        .run(timestamp + INBOUND_QUEUE_LEASE_MS, timestamp, id, ...(owner ? [owner] : []));
+      return Number(result.changes) > 0;
+    });
+  }
+
+  function markInboundFailed(
+    id: number,
+    error: unknown,
+    owner?: string,
+  ): BncrInboundQueueFailureResult {
+    const timestamp = now();
+    const message = errorMessageOf(error);
+    return runWriteTransaction(db, () => {
+      const row = db.prepare('SELECT attempts FROM inbound_queue WHERE id = ?').get(id) as
+        | { attempts: number }
+        | undefined;
+      if (!row) return { attempts: 0, terminal: false };
+      if (owner) {
+        const owned = db.prepare('SELECT claim_owner FROM inbound_queue WHERE id = ?').get(id) as
+          | { claim_owner: string | null }
+          | undefined;
+        if (owned?.claim_owner && owned.claim_owner !== owner) {
+          return {
+            attempts: Number(row.attempts),
+            terminal: Number(row.attempts) >= INBOUND_QUEUE_MAX_ATTEMPTS,
+          };
+        }
+      }
+      const attempts = Number(row.attempts) + 1;
+      const terminal = attempts >= INBOUND_QUEUE_MAX_ATTEMPTS;
+      const backoffMs = Math.min(
+        INBOUND_QUEUE_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1),
+        INBOUND_QUEUE_RETRY_MAX_MS,
+      );
+      db.prepare(
+        `UPDATE inbound_queue
+         SET status = ?,
+             attempts = ?,
+             last_error = ?,
+             claim_owner = NULL,
+             claimed_at = NULL,
+             lease_expires_at = NULL,
+             next_attempt_at = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        terminal ? 'dead' : 'queued',
+        attempts,
+        message,
+        terminal ? null : timestamp + backoffMs,
+        timestamp,
+        id,
+      );
+      return { attempts, terminal };
+    });
+  }
+
+  function markInboundCompleted(id: number, owner?: string): boolean {
+    const timestamp = now();
+    const ownerCondition = owner ? ' AND claim_owner = ?' : '';
+    return runWriteTransaction(db, () => {
+      const result = db
+        .prepare(
+          `UPDATE inbound_queue
+           SET status = 'completed',
+               claim_owner = NULL,
+               claimed_at = NULL,
+               lease_expires_at = NULL,
+               next_attempt_at = NULL,
+               completed_at = ?,
+               updated_at = ?
+           WHERE id = ? AND status IN ('claimed','processing')${ownerCondition}`,
+        )
+        .run(timestamp, timestamp, id, ...(owner ? [owner] : []));
+      return Number(result.changes) > 0;
+    });
+  }
+
+  function deferInbound(id: number, delayMs: number, error: unknown, owner?: string): boolean {
+    const timestamp = now();
+    const ownerCondition = owner ? ' AND claim_owner = ?' : '';
+    return runWriteTransaction(db, () => {
+      const result = db
+        .prepare(
+          `UPDATE inbound_queue
+           SET status = 'queued',
+               last_error = ?,
+               claim_owner = NULL,
+               claimed_at = NULL,
+               lease_expires_at = NULL,
+               next_attempt_at = ?,
+               updated_at = ?
+           WHERE id = ? AND status IN ('claimed','processing')${ownerCondition}`,
+        )
+        .run(
+          errorMessageOf(error).slice(0, 500),
+          timestamp + Math.max(1_000, Math.floor(delayMs)),
+          timestamp,
+          id,
+          ...(owner ? [owner] : []),
+        );
+      return Number(result.changes) > 0;
+    });
+  }
+
+  function recoverInboundInFlight(): number {
+    const timestamp = now();
+    return runWriteTransaction(db, () => {
+      const result = db
+        .prepare(
+          `UPDATE inbound_queue
+           SET status = 'queued',
+               last_error = 'startup in-flight recovered',
+               claim_owner = NULL,
+               claimed_at = NULL,
+               lease_expires_at = NULL,
+               next_attempt_at = NULL,
+               updated_at = ?
+           WHERE status IN ('claimed','processing')`,
+        )
+        .run(timestamp);
+      return Number(result.changes);
+    });
+  }
+
+  function listInboundQueue(): BncrInboundQueueRow[] {
+    return (
+      db
+        .prepare(
+          `SELECT id, queue_key, account_id, status, attempts, payload_json,
+                  last_error, next_attempt_at, claim_owner, created_at, updated_at
+           FROM inbound_queue
+           ORDER BY id ASC`,
+        )
+        .all() as Parameters<typeof parseInboundQueueRow>[0][]
+    ).map(parseInboundQueueRow);
+  }
+
+  const inboundQueue: BncrInboundQueue = {
+    enqueue: enqueueInbound,
+    claimNext: claimNextInbound,
+    markProcessing: markInboundProcessing,
+    markFailed: markInboundFailed,
+    defer: deferInbound,
+    markCompleted: markInboundCompleted,
+    // Any live worker may resume rows left by a previous process; ownership is
+    // re-established by claimNext with the new owner token.
+    recoverInFlight: recoverInboundInFlight,
+    list: listInboundQueue,
+  };
+
   return {
     getPath: () => dbPath,
     close: () => db.close(),
@@ -3205,6 +3568,7 @@ export function createBncrSqliteStateDatabase(
     claimNextHistoryShard,
     cleanupCompletedHistoryShards: () => cleanupCompletedHistoryShards(db, now()),
     listHistoryShards,
+    inboundQueue,
   };
 }
 

@@ -50,6 +50,7 @@ import type {
   BncrHistoryShardCreateInput,
   BncrHistoryShardCreateResult,
   BncrHistoryShardQueue,
+  BncrInboundQueue,
   BncrPurgeSessionArtifactsArgs,
   BncrSqliteControlState,
   BncrSqliteHistoryState,
@@ -1467,6 +1468,27 @@ export function createBncrStateStore(runtime: {
       sqliteState?.renewHistoryShardLease(shardId, owner || getConversationHistorySerialOwner()) ??
       false,
   };
+
+  const inboundQueue: BncrInboundQueue = {
+    enqueue: (input) => {
+      if (!sqliteState) return null;
+      return sqliteState.inboundQueue.enqueue(input);
+    },
+    claimNext: (owner, skipAccounts) =>
+      sqliteState?.inboundQueue.claimNext(owner, skipAccounts) ?? null,
+    markProcessing: (id, owner) => sqliteState?.inboundQueue.markProcessing(id, owner) ?? false,
+    markFailed: (id, error, owner) =>
+      sqliteState?.inboundQueue.markFailed(id, error, owner) ?? { attempts: 0, terminal: false },
+    defer: (id, delayMs, error, owner) =>
+      sqliteState?.inboundQueue.defer(id, delayMs, error, owner) ?? false,
+    markCompleted: (id, owner) => sqliteState?.inboundQueue.markCompleted(id, owner) ?? false,
+    recoverInFlight: async (owner) => {
+      const statePath = runtime.getStatePath();
+      const sqlite = await resolveSqliteState(statePath);
+      return sqlite?.inboundQueue.recoverInFlight(owner) ?? 0;
+    },
+    list: () => sqliteState?.inboundQueue.list() ?? [],
+  };
   return {
     loadPersistedAccountTimestampMap,
     dumpPersistedAccountTimestampMap,
@@ -1517,5 +1539,7 @@ export function createBncrStateStore(runtime: {
       );
     },
     historyShardQueue,
+    inboundQueue,
+    isInboundQueueReady: () => Boolean(sqliteState),
   };
 }

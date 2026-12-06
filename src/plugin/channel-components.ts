@@ -226,6 +226,14 @@ export function createBncrInboundHandlersComponent(runtime: {
     trigger?: string;
     reason?: string;
   }) => void;
+  enqueuePersistentInbound?:
+    | ((args: { queueKey: string; accountId: string; payloadJson: string }) => {
+        ok: boolean;
+        duplicate?: boolean;
+        error?: string;
+        unavailable?: boolean;
+      })
+    | null;
   rememberSessionRoute: (sessionKey: string, accountId: string, route: BncrRoute) => void;
   enqueueFromReply: (args: {
     accountId: string;
@@ -293,6 +301,9 @@ export function createBncrInboundHandlersComponent(runtime: {
         trigger: OUTBOUND_FLUSH_TRIGGER.INBOUND,
         reason: OUTBOUND_FLUSH_REASON.INBOUND_ACCEPTED,
       }),
+    enqueuePersistentInbound: runtime.enqueuePersistentInbound
+      ? (args) => runtime.enqueuePersistentInbound!(args)
+      : undefined,
     dispatchInbound: ({
       cfg,
       parsed,

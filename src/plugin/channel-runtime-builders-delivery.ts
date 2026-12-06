@@ -146,6 +146,14 @@ export function buildBncrInboundSurfaceRuntime(deps: {
     trigger?: string;
     reason?: string;
   }) => void;
+  enqueuePersistentInbound?:
+    | ((args: { queueKey: string; accountId: string; payloadJson: string }) => {
+        ok: boolean;
+        duplicate?: boolean;
+        error?: string;
+        unavailable?: boolean;
+      })
+    | null;
   rememberSessionRoute: (sessionKey: string, accountId: string, route: BncrRoute) => void;
   enqueueFromReply: (args: {
     accountId: string;
