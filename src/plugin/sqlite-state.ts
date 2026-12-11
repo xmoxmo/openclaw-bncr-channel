@@ -103,6 +103,7 @@ export type BncrInboundQueueCreateInput = {
   queueKey: string;
   accountId: string;
   payloadJson: string;
+  dispatchLaneKey?: string | null;
 };
 
 export type BncrInboundQueueCreateResult = {
@@ -115,6 +116,7 @@ export type BncrInboundQueueRow = {
   id: number;
   queueKey: string;
   accountId: string;
+  dispatchLaneKey: string | null;
   status: string;
   attempts: number;
   payloadJson: string;
@@ -132,7 +134,7 @@ export type BncrInboundQueueFailureResult = {
 
 export type BncrInboundQueue = {
   enqueue: (input: BncrInboundQueueCreateInput) => BncrInboundQueueCreateResult | null;
-  claimNext: (owner?: string, skipAccounts?: readonly string[]) => BncrInboundQueueRow | null;
+  claimNext: (owner?: string, skipLanes?: readonly string[]) => BncrInboundQueueRow | null;
   markProcessing: (id: number, owner?: string) => boolean;
   markFailed: (id: number, error: unknown, owner?: string) => BncrInboundQueueFailureResult;
   defer: (id: number, delayMs: number, error: unknown, owner?: string) => boolean;
@@ -593,6 +595,15 @@ CREATE INDEX idx_inbound_queue_ready
   ON inbound_queue(status, account_id, next_attempt_at, id);
 CREATE INDEX idx_inbound_queue_account
   ON inbound_queue(account_id, created_at, id);
+`,
+  },
+  {
+    version: 10,
+    name: 'bncr-inbound-queue-dispatch-lane',
+    up: `
+ALTER TABLE inbound_queue ADD COLUMN dispatch_lane_key TEXT;
+CREATE INDEX idx_inbound_queue_lane
+  ON inbound_queue(status, dispatch_lane_key, next_attempt_at, id);
 `,
   },
 ];
@@ -3211,6 +3222,7 @@ export function createBncrSqliteStateDatabase(
     id: number | bigint;
     queue_key: string;
     account_id: string;
+    dispatch_lane_key?: string | null;
     status: string;
     attempts: number;
     payload_json: string;
@@ -3224,6 +3236,7 @@ export function createBncrSqliteStateDatabase(
       id: Number(row.id),
       queueKey: row.queue_key,
       accountId: row.account_id,
+      dispatchLaneKey: row.dispatch_lane_key ? String(row.dispatch_lane_key) : null,
       status: row.status,
       attempts: Number(row.attempts),
       payloadJson: row.payload_json,
@@ -3241,6 +3254,7 @@ export function createBncrSqliteStateDatabase(
     const queueKey = String(input.queueKey || '').trim();
     const accountId = String(input.accountId || '').trim();
     const payloadJson = String(input.payloadJson || '');
+    const dispatchLaneKey = input.dispatchLaneKey ? String(input.dispatchLaneKey).trim() : '';
     if (!queueKey || !accountId || !payloadJson) return null;
     const timestamp = now();
     return runWriteTransaction(db, () => {
@@ -3257,10 +3271,10 @@ export function createBncrSqliteStateDatabase(
       const result = db
         .prepare(
           `INSERT INTO inbound_queue (
-             queue_key, account_id, status, payload_json, created_at, updated_at
-           ) VALUES (?, ?, 'queued', ?, ?, ?)`,
+             queue_key, account_id, dispatch_lane_key, status, payload_json, created_at, updated_at
+           ) VALUES (?, ?, ?, 'queued', ?, ?, ?)`,
         )
-        .run(queueKey, accountId, payloadJson, timestamp, timestamp);
+        .run(queueKey, accountId, dispatchLaneKey || null, payloadJson, timestamp, timestamp);
       return {
         id: Number(result.lastInsertRowid),
         created: true,
@@ -3271,14 +3285,19 @@ export function createBncrSqliteStateDatabase(
 
   function claimNextInbound(
     owner = 'bncr-node',
-    skipAccounts: readonly string[] = [],
+    skipLanes: readonly string[] = [],
   ): BncrInboundQueueRow | null {
     const timestamp = now();
-    const accounts = Array.from(
-      new Set(skipAccounts.map((value) => String(value || '').trim()).filter(Boolean)),
+    const lanes = Array.from(
+      new Set(skipLanes.map((value) => String(value || '').trim()).filter(Boolean)),
     );
-    const accountCondition =
-      accounts.length > 0 ? ` AND account_id NOT IN (${accounts.map(() => '?').join(', ')})` : '';
+    const laneCondition =
+      lanes.length > 0
+        ? ` AND (CASE
+              WHEN dispatch_lane_key IS NULL OR dispatch_lane_key = '' THEN account_id
+              ELSE dispatch_lane_key
+            END) NOT IN (${lanes.map(() => '?').join(', ')})`
+        : '';
     return runWriteTransaction(db, () => {
       db.prepare(
         `UPDATE inbound_queue
@@ -3295,17 +3314,17 @@ export function createBncrSqliteStateDatabase(
       ).run(timestamp, timestamp);
       const row = db
         .prepare(
-          `SELECT id, queue_key, account_id, status, attempts, payload_json,
+          `SELECT id, queue_key, account_id, dispatch_lane_key, status, attempts, payload_json,
                   last_error, next_attempt_at, claim_owner, created_at, updated_at
            FROM inbound_queue
            WHERE status = 'queued'
              AND attempts < ?
              AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-             AND (claim_owner IS NULL OR claim_owner = ?)${accountCondition}
+             AND (claim_owner IS NULL OR claim_owner = ?)${laneCondition}
            ORDER BY created_at ASC, id ASC
            LIMIT 1`,
         )
-        .get(INBOUND_QUEUE_MAX_ATTEMPTS, timestamp, owner, ...accounts) as
+        .get(INBOUND_QUEUE_MAX_ATTEMPTS, timestamp, owner, ...lanes) as
         | Parameters<typeof parseInboundQueueRow>[0]
         | undefined;
       if (!row) return null;
@@ -3470,7 +3489,7 @@ export function createBncrSqliteStateDatabase(
     return (
       db
         .prepare(
-          `SELECT id, queue_key, account_id, status, attempts, payload_json,
+          `SELECT id, queue_key, account_id, dispatch_lane_key, status, attempts, payload_json,
                   last_error, next_attempt_at, claim_owner, created_at, updated_at
            FROM inbound_queue
            ORDER BY id ASC`,

@@ -1,9 +1,38 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 
 const pluginPackageName = '@xmoxmo/bncr';
 const sdkCoreSpecifier = 'openclaw/plugin-sdk/core';
 const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+// The Gateway may register the channel repeatedly in one process (startup,
+// config publish, plugin reload). Runtime roots and module resolution are
+// immutable for a running process, but synchronous filesystem probes are
+// expensive on this host. Cache only successful resolutions; failures are
+// never cached so a later repair still gets a fresh attempt.
+const openClawPackageRootCache = new Map<string, string[]>();
+const sdkCorePathByRequire = new WeakMap<NodeRequire, string | null>();
+const sdkCorePathByRoot = new Map<string, string | null>();
+
+function withCached(map: Map<string, string[]>, key: string, read: () => string[]) {
+  const cached = map.get(key);
+  if (cached) return cached;
+  const value = read();
+  if (value.length > 0) map.set(key, value);
+  return value;
+}
+
+function withNullableCached(
+  map: Map<string, string | null>,
+  key: string,
+  read: () => string | null,
+) {
+  if (map.has(key)) return map.get(key) ?? null;
+  const value = read();
+  if (value) map.set(key, value);
+  return value;
+}
 
 export function resolveBncrPluginRoot(filePath: string) {
   let current =
@@ -27,6 +56,26 @@ export function resolveBncrPluginRoot(filePath: string) {
   }
 }
 
+function resolveSdkCorePathFromPackageRoot(runtimeRoot: string): string | null {
+  if (!runtimeRoot) return null;
+  return withNullableCached(sdkCorePathByRoot, runtimeRoot, () => {
+    const pkgRequire = createRequire(path.join(runtimeRoot, 'package.json'));
+    let resolved: string | null;
+    try {
+      resolved = pkgRequire.resolve(sdkCoreSpecifier);
+    } catch {
+      return null;
+    }
+    const withinRoot =
+      resolved && path.isAbsolute(resolved)
+        ? path.relative(path.resolve(runtimeRoot), path.resolve(resolved))
+        : '';
+    return resolved && withinRoot && !withinRoot.startsWith('..') && !path.isAbsolute(withinRoot)
+      ? resolved
+      : null;
+  });
+}
+
 function resolveGlobalNodeModulesRoots(): string[] {
   let execPath = process.execPath;
   try {
@@ -43,16 +92,6 @@ function resolveGlobalNodeModulesRoots(): string[] {
     roots.push(path.join(process.env.APPDATA, 'npm', 'node_modules'));
   }
   return roots;
-}
-
-function readOpenClawPackageName(pkgPath: string) {
-  try {
-    const raw = fs.readFileSync(pkgPath, 'utf8');
-    const parsed = JSON.parse(raw);
-    return typeof parsed?.name === 'string' ? parsed.name : '';
-  } catch {
-    return '';
-  }
 }
 
 function readOpenClawPackageMetadata(pkgPath: string): { name: string; version: string } | null {
@@ -82,36 +121,52 @@ function unique(items: string[]) {
   return out;
 }
 
-function findOpenClawPackageRoot(startPath: string) {
+export function readOpenClawPackageRoot(startPath: string): string[] {
+  return withCached(openClawPackageRootCache, startPath, () =>
+    readOpenClawPackageRootUncached(startPath),
+  );
+}
+
+function readOpenClawPackageRootUncached(startPath: string): string[] {
+  // Trusted runtime root. Require the full name+version manifest so a
+  // partial metadata file cannot be mistaken for the running OpenClaw root.
   let current = startPath;
   try {
     current = fs.realpathSync(startPath);
   } catch {
     // keep original path when realpath fails
   }
-
   let cursor = current;
   while (true) {
     const statPath = fs.existsSync(cursor) ? cursor : path.dirname(cursor);
     const pkgPath = path.join(statPath, 'package.json');
-    if (fs.existsSync(pkgPath) && readOpenClawPackageName(pkgPath) === 'openclaw') {
-      return statPath;
+    if (fs.existsSync(pkgPath)) {
+      const metadata = readOpenClawPackageMetadata(pkgPath);
+      if (metadata?.name === 'openclaw') {
+        try {
+          return [fs.realpathSync(statPath)];
+        } catch {
+          return [statPath];
+        }
+      }
     }
     const parent = path.dirname(statPath);
     if (parent === statPath) break;
     cursor = parent;
   }
-  return '';
+  return [];
+}
+
+function readTrustedRuntimeRoots(): string[] {
+  return unique(
+    [process.argv[1] || '', process.execPath]
+      .flatMap((candidate) => readOpenClawPackageRoot(candidate))
+      .filter(Boolean),
+  );
 }
 
 function collectOpenClawCandidates(pluginDir: string) {
-  // The running CLI is the strongest trust anchor. If it points into an
-  // OpenClaw package, repair only from that exact installation.
-  const runtimeCandidates = unique(
-    [process.argv[1] || '', process.execPath]
-      .map((candidate) => findOpenClawPackageRoot(candidate))
-      .filter(Boolean),
-  );
+  const runtimeCandidates = readTrustedRuntimeRoots();
   if (runtimeCandidates.length > 0) return runtimeCandidates;
 
   const directCandidates = [
@@ -127,7 +182,7 @@ function collectOpenClawCandidates(pluginDir: string) {
   }
 
   const packageRoots = unique(
-    directCandidates.map((candidate) => findOpenClawPackageRoot(candidate)).filter(Boolean),
+    directCandidates.flatMap((candidate) => readOpenClawPackageRoot(candidate)),
   );
 
   return packageRoots.filter((candidate) => {
@@ -136,13 +191,91 @@ function collectOpenClawCandidates(pluginDir: string) {
   });
 }
 
-function canResolveSdkCore(pluginRequire: NodeRequire) {
+function resolveSdkCorePath(pluginRequire: NodeRequire): string | null {
+  const cached = sdkCorePathByRequire.get(pluginRequire);
+  if (cached !== undefined) return cached;
+  let resolved: string | null;
   try {
-    pluginRequire.resolve(sdkCoreSpecifier);
-    return true;
+    resolved = pluginRequire.resolve(sdkCoreSpecifier);
+  } catch {
+    resolved = null;
+  }
+  // A failed resolution is not cached: repair may create the link later.
+  if (resolved) sdkCorePathByRequire.set(pluginRequire, resolved);
+  return resolved;
+}
+
+function hasLinkToOpenClawRoot(linkPath: string, runtimeRoot: string): boolean {
+  if (!runtimeRoot) return false;
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(linkPath);
   } catch {
     return false;
   }
+  if (!stat.isSymbolicLink()) return false;
+
+  let existingTarget: string;
+  try {
+    existingTarget = fs.realpathSync(linkPath);
+  } catch {
+    return false;
+  }
+
+  let declaredTarget: string;
+  try {
+    declaredTarget = fs.readlinkSync(linkPath);
+  } catch {
+    return false;
+  }
+
+  const declaredAbsolute = path.resolve(path.dirname(linkPath), declaredTarget);
+  const normalizedDeclared = path.normalize(declaredAbsolute);
+  const normalizedExisting = path.normalize(existingTarget);
+  const normalizedRuntimeRoot = path.normalize(path.resolve(runtimeRoot));
+  let declaredResolvesToRuntimeRoot = normalizedDeclared === normalizedRuntimeRoot;
+  if (!declaredResolvesToRuntimeRoot) {
+    try {
+      declaredResolvesToRuntimeRoot =
+        path.normalize(fs.realpathSync(declaredAbsolute)) === normalizedRuntimeRoot;
+    } catch {
+      declaredResolvesToRuntimeRoot = false;
+    }
+  }
+  return (
+    declaredResolvesToRuntimeRoot &&
+    normalizedExisting === normalizedRuntimeRoot &&
+    Boolean(readOpenClawPackageMetadata(path.join(runtimeRoot, 'package.json')))
+  );
+}
+
+function hasUsableOpenClawLinkFromRoots(pluginDir: string, runtimeRoots: string[]): boolean {
+  // Fast path checks only the two symlink positions bncr itself may use.
+  // It never enumerates node_modules, so missing SDK files are left to the
+  // normal module-resolution failure instead of triggering a full scan.
+  if (runtimeRoots.length === 0) return false;
+
+  const linkPaths = unique([
+    path.join(pluginDir, 'node_modules', 'openclaw'),
+    path.join(pluginDir, '..', 'node_modules', 'openclaw'),
+  ]);
+  for (const linkPath of linkPaths) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(linkPath);
+    } catch {
+      continue;
+    }
+    if (!stat.isSymbolicLink()) continue;
+    if (runtimeRoots.some((runtimeRoot) => hasLinkToOpenClawRoot(linkPath, runtimeRoot))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasUsableOpenClawLink(pluginDir: string): boolean {
+  return hasUsableOpenClawLinkFromRoots(pluginDir, readTrustedRuntimeRoots());
 }
 
 function ensurePluginNodeModulesLink(pluginDir: string, targetRoot: string) {
@@ -192,14 +325,31 @@ export function resolveBncrRuntimeSourceDir(pluginDir: string) {
 }
 
 export function ensureBncrOpenClawSdkResolution(pluginDir: string, pluginRequire: NodeRequire) {
-  if (canResolveSdkCore(pluginRequire)) return;
+  const resolvedSdkPath = resolveSdkCorePath(pluginRequire);
+  if (resolvedSdkPath) return;
+
+  const runtimeRoots = readTrustedRuntimeRoots();
+  const rootWithSdk = runtimeRoots.find((root) => resolveSdkCorePathFromPackageRoot(root));
+  if (rootWithSdk) {
+    try {
+      ensurePluginNodeModulesLink(pluginDir, rootWithSdk);
+      if (resolveSdkCorePath(pluginRequire)) return;
+    } catch (error) {
+      const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      throw new Error(
+        `bncr found ${sdkCoreSpecifier} in the running OpenClaw root ${rootWithSdk}, but could not bind it from ${pluginDir}. ${detail}`,
+      );
+    }
+  }
+
+  if (hasUsableOpenClawLinkFromRoots(pluginDir, runtimeRoots)) return;
 
   let lastError = '';
   const candidates = collectOpenClawCandidates(pluginDir);
   for (const candidate of candidates) {
     try {
       ensurePluginNodeModulesLink(pluginDir, candidate);
-      if (canResolveSdkCore(pluginRequire)) return;
+      if (resolveSdkCorePath(pluginRequire)) return;
     } catch (error) {
       lastError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
     }

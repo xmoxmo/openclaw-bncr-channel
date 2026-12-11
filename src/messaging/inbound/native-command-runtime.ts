@@ -1,4 +1,4 @@
-import { emitBncrLogLine } from '../../core/logging.ts';
+import { emitBncrLogLine, resolveBncrDebugEnabled } from '../../core/logging.ts';
 import {
   formatDisplayScope,
   normalizeInboundSessionKey,
@@ -257,5 +257,6 @@ export function resolveNativeCommandDebugEnabled(args: {
   cfg: BncrInboundConfig;
   channelId: string;
 }) {
-  return args.cfg?.channels?.[args.channelId]?.debug?.verbose === true;
+  const configValue = args.cfg?.channels?.[args.channelId]?.debug?.verbose === true;
+  return resolveBncrDebugEnabled(configValue);
 }

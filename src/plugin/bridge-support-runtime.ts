@@ -1,4 +1,5 @@
 import { HOST_DEFAULT_AGENT_ID } from '../core/agent-surface.ts';
+import { resolveBncrDebugEnabled } from '../core/logging.ts';
 import { asSanitizedString } from '../core/value-sanitize.ts';
 import type { BncrChannelConfigRoot } from './channel-runtime-types.ts';
 
@@ -52,7 +53,8 @@ export function createBridgeSupportRuntime(args: {
         channels?: Record<string, { debug?: { verbose?: unknown } }>;
       };
       const raw = cfg?.channels?.[args.channelId]?.debug?.verbose;
-      const next = typeof raw === 'boolean' ? raw : false;
+      const configValue = typeof raw === 'boolean' ? raw : false;
+      const next = resolveBncrDebugEnabled(configValue);
       const changed = next !== args.readDebugVerbose();
       args.writeDebugVerbose(next);
       if (changed || options?.forceLog) {

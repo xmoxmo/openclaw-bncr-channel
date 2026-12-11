@@ -3,11 +3,16 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import {
   buildBncrDebugJsonMessage,
+  clearBncrDebugOverride,
   formatBncrLogLine,
+  getBncrDebugOverride,
   normalizeBncrLogLine,
   redactBncrLogText,
+  resolveBncrDebugEnabled,
+  setBncrDebugOverride,
   summarizeBncrTextPreview,
 } from '../../src/core/logging.ts';
+import { resolveNativeCommandDebugEnabled } from '../../src/messaging/inbound/native-command-runtime.ts';
 
 function sha12(raw) {
   return createHash('sha256').update(raw).digest('hex').slice(0, 12);
@@ -21,6 +26,53 @@ test('formatBncrLogLine normalizes scope and message', () => {
   assert.equal(formatBncrLogLine(' inbound ', ' hello '), '[bncr] inbound hello');
   assert.equal(formatBncrLogLine('', 'hello'), '[bncr] hello');
   assert.equal(formatBncrLogLine('debug', ''), '[bncr] debug');
+});
+
+test('runtime debug override wins over config until cleared', () => {
+  clearBncrDebugOverride();
+  assert.equal(getBncrDebugOverride(), null);
+  assert.equal(resolveBncrDebugEnabled(false), false);
+  assert.equal(resolveBncrDebugEnabled(true), true);
+
+  setBncrDebugOverride(true);
+  assert.equal(getBncrDebugOverride(), true);
+  assert.equal(resolveBncrDebugEnabled(false), true);
+
+  setBncrDebugOverride(false);
+  assert.equal(getBncrDebugOverride(), false);
+  assert.equal(resolveBncrDebugEnabled(true), false);
+
+  clearBncrDebugOverride();
+  assert.equal(getBncrDebugOverride(), null);
+  assert.equal(resolveBncrDebugEnabled(true), true);
+  assert.equal(resolveBncrDebugEnabled(false), false);
+});
+
+test('native command debug gate shares the runtime debug override', () => {
+  clearBncrDebugOverride();
+  const args = { cfg: { channels: { bncr: { debug: { verbose: false } } } }, channelId: 'bncr' };
+  assert.equal(resolveNativeCommandDebugEnabled(args), false);
+
+  setBncrDebugOverride(true);
+  assert.equal(resolveNativeCommandDebugEnabled(args), true);
+
+  setBncrDebugOverride(false);
+  assert.equal(
+    resolveNativeCommandDebugEnabled({
+      cfg: { channels: { bncr: { debug: { verbose: true } } } },
+      channelId: 'bncr',
+    }),
+    false,
+  );
+
+  clearBncrDebugOverride();
+  assert.equal(
+    resolveNativeCommandDebugEnabled({
+      cfg: { channels: { bncr: { debug: { verbose: true } } } },
+      channelId: 'bncr',
+    }),
+    true,
+  );
 });
 
 test('normalizeBncrLogLine preserves existing prefix', () => {

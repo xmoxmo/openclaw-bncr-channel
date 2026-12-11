@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 
+import { clearBncrDebugOverride, getBncrDebugOverride } from '../../src/core/logging.ts';
 import { dispatchBncrInbound } from '../../src/messaging/inbound/dispatch.ts';
 import { parseBncrInboundParams } from '../../src/messaging/inbound/parse.ts';
 import { setBncrSessionResetRuntimeForTest } from '../../src/openclaw/session-reset-runtime.ts';
@@ -198,6 +199,48 @@ test('slash verbose command emits detailed native-command JSON only in verbose d
         line.includes('"msgId":"slash-verbose-debug"'),
     ),
   );
+});
+
+test('slash debug command toggles in-memory debug override without session writes', async () => {
+  clearBncrDebugOverride();
+  const { api, storePath } = createInboundApiStub();
+  const parsed = parseBncrInboundParams({
+    accountId: 'Primary',
+    clientId: 'client-1',
+    platform: 'tgBot',
+    groupId: '-1001',
+    userId: '10001',
+    isAdmin: true,
+    type: 'text',
+    msg: '/bncr debug on',
+    mimeType: 'text/plain',
+    msgId: 'slash-debug-on',
+  });
+  const enqueueCalls = [];
+
+  const { logLines } = await withConsoleCapture('log', async ({ log }) => {
+    await dispatchBncrInbound({
+      api,
+      channelId: 'bncr',
+      cfg: {},
+      parsed,
+      canonicalAgentId: 'orion',
+      rememberSessionRoute() {},
+      enqueueFromReply: async (args) => {
+        enqueueCalls.push(args);
+      },
+      setInboundActivity() {},
+      scheduleSave() {},
+    });
+    return { logLines: log };
+  });
+
+  assert.equal(getBncrDebugOverride(), true);
+  assert.equal(enqueueCalls.length, 1);
+  assert.equal(enqueueCalls[0].payload.text, 'Debug logging enabled temporarily.');
+  assert.equal(fs.existsSync(storePath), false, 'debug command must not persist session state');
+  assert.ok(logLines.some((line) => line.includes('[bncr] debug runtime override true')));
+  clearBncrDebugOverride();
 });
 
 test('slash command with native reply is handled on bncr route without normal agent fallback', async () => {

@@ -503,12 +503,26 @@ function createBncrGatewayMethodRegistry(runtime2) {
       throw error;
     }
   };
+  const dispatchGatewayMethodDeferred = (name, opts, registryFingerprint) => {
+    const gatewayRuntime = runtime2.getGatewayRuntime();
+    const declaration = registryFingerprint ? gatewayRuntime.registryDeclarations?.get(registryFingerprint) : void 0;
+    const lifecycleFailed = gatewayRuntime.lifecycle?.active?.phase === "failed";
+    const declarationFailed = declaration?.registration === "failed";
+    const dispatchAllowed = declaration ? declaration.state !== "retired" && !declarationFailed && !lifecycleFailed : !gatewayRuntime.lifecycle?.active;
+    if (registryFingerprint && !dispatchAllowed) {
+      throw new Error(`bncr lifecycle registry is inactive for ${name}`);
+    }
+    if (!gatewayRuntime.currentBridge) {
+      throw new Error(`bncr gateway runtime unavailable for ${name}`);
+    }
+    return Promise.resolve().then(() => dispatchGatewayMethod(name, opts, registryFingerprint));
+  };
   const mirrorGatewayMethodForMockApi = (api, name) => {
     if (!Array.isArray(api?.methods)) return;
     if (api.methods.some((item) => item?.name === name)) return;
     api.methods.push({
       name,
-      handler: (opts) => dispatchGatewayMethod(
+      handler: (opts) => dispatchGatewayMethodDeferred(
         name,
         opts,
         runtime2.getRegisterMeta(api).registryFingerprint || runtime2.getRegistryFingerprint(api)
@@ -536,7 +550,7 @@ function createBncrGatewayMethodRegistry(runtime2) {
     }
     api.registerGatewayMethod(
       name,
-      (opts) => dispatchGatewayMethod(name, opts, registryFingerprint)
+      (opts) => dispatchGatewayMethodDeferred(name, opts, registryFingerprint)
     );
     mirrorGatewayMethodForMockApi(api, name);
     registryMethods.add(name);
@@ -789,16 +803,33 @@ function createBncrBridgeSingletonManager(runtime2) {
 
 // src/bootstrap/runtime-loader.ts
 import fs2 from "node:fs";
-import { createRequire } from "node:module";
+import { createRequire as createRequire2 } from "node:module";
 import path2 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/bootstrap/runtime-discovery.ts
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 var pluginPackageName = "@xmoxmo/bncr";
 var sdkCoreSpecifier = "openclaw/plugin-sdk/core";
 var linkType = process.platform === "win32" ? "junction" : "dir";
+var openClawPackageRootCache = /* @__PURE__ */ new Map();
+var sdkCorePathByRequire = /* @__PURE__ */ new WeakMap();
+var sdkCorePathByRoot = /* @__PURE__ */ new Map();
+function withCached(map, key, read) {
+  const cached = map.get(key);
+  if (cached) return cached;
+  const value = read();
+  if (value.length > 0) map.set(key, value);
+  return value;
+}
+function withNullableCached(map, key, read) {
+  if (map.has(key)) return map.get(key) ?? null;
+  const value = read();
+  if (value) map.set(key, value);
+  return value;
+}
 function resolveBncrPluginRoot(filePath) {
   let current = fs.existsSync(filePath) && fs.statSync(filePath).isDirectory() ? filePath : path.dirname(filePath);
   while (true) {
@@ -816,6 +847,20 @@ function resolveBncrPluginRoot(filePath) {
     current = parent;
   }
 }
+function resolveSdkCorePathFromPackageRoot(runtimeRoot) {
+  if (!runtimeRoot) return null;
+  return withNullableCached(sdkCorePathByRoot, runtimeRoot, () => {
+    const pkgRequire = createRequire(path.join(runtimeRoot, "package.json"));
+    let resolved;
+    try {
+      resolved = pkgRequire.resolve(sdkCoreSpecifier);
+    } catch {
+      return null;
+    }
+    const withinRoot = resolved && path.isAbsolute(resolved) ? path.relative(path.resolve(runtimeRoot), path.resolve(resolved)) : "";
+    return resolved && withinRoot && !withinRoot.startsWith("..") && !path.isAbsolute(withinRoot) ? resolved : null;
+  });
+}
 function resolveGlobalNodeModulesRoots() {
   let execPath = process.execPath;
   try {
@@ -831,15 +876,6 @@ function resolveGlobalNodeModulesRoots() {
     roots.push(path.join(process.env.APPDATA, "npm", "node_modules"));
   }
   return roots;
-}
-function readOpenClawPackageName(pkgPath) {
-  try {
-    const raw = fs.readFileSync(pkgPath, "utf8");
-    const parsed = JSON.parse(raw);
-    return typeof parsed?.name === "string" ? parsed.name : "";
-  } catch {
-    return "";
-  }
 }
 function readOpenClawPackageMetadata(pkgPath) {
   try {
@@ -863,7 +899,14 @@ function unique(items) {
   }
   return out;
 }
-function findOpenClawPackageRoot(startPath) {
+function readOpenClawPackageRoot(startPath) {
+  return withCached(
+    openClawPackageRootCache,
+    startPath,
+    () => readOpenClawPackageRootUncached(startPath)
+  );
+}
+function readOpenClawPackageRootUncached(startPath) {
   let current = startPath;
   try {
     current = fs.realpathSync(startPath);
@@ -873,19 +916,29 @@ function findOpenClawPackageRoot(startPath) {
   while (true) {
     const statPath = fs.existsSync(cursor) ? cursor : path.dirname(cursor);
     const pkgPath = path.join(statPath, "package.json");
-    if (fs.existsSync(pkgPath) && readOpenClawPackageName(pkgPath) === "openclaw") {
-      return statPath;
+    if (fs.existsSync(pkgPath)) {
+      const metadata = readOpenClawPackageMetadata(pkgPath);
+      if (metadata?.name === "openclaw") {
+        try {
+          return [fs.realpathSync(statPath)];
+        } catch {
+          return [statPath];
+        }
+      }
     }
     const parent = path.dirname(statPath);
     if (parent === statPath) break;
     cursor = parent;
   }
-  return "";
+  return [];
+}
+function readTrustedRuntimeRoots() {
+  return unique(
+    [process.argv[1] || "", process.execPath].flatMap((candidate) => readOpenClawPackageRoot(candidate)).filter(Boolean)
+  );
 }
 function collectOpenClawCandidates(pluginDir2) {
-  const runtimeCandidates = unique(
-    [process.argv[1] || "", process.execPath].map((candidate) => findOpenClawPackageRoot(candidate)).filter(Boolean)
-  );
+  const runtimeCandidates = readTrustedRuntimeRoots();
   if (runtimeCandidates.length > 0) return runtimeCandidates;
   const directCandidates = [
     path.join(pluginDir2, "node_modules", "openclaw"),
@@ -898,20 +951,79 @@ function collectOpenClawCandidates(pluginDir2) {
     directCandidates.push(path.join(root, "openclaw"));
   }
   const packageRoots = unique(
-    directCandidates.map((candidate) => findOpenClawPackageRoot(candidate)).filter(Boolean)
+    directCandidates.flatMap((candidate) => readOpenClawPackageRoot(candidate))
   );
   return packageRoots.filter((candidate) => {
     const pkgJson = path.join(candidate, "package.json");
     return Boolean(readOpenClawPackageMetadata(pkgJson)?.name === "openclaw");
   });
 }
-function canResolveSdkCore(pluginRequire2) {
+function resolveSdkCorePath(pluginRequire2) {
+  const cached = sdkCorePathByRequire.get(pluginRequire2);
+  if (cached !== void 0) return cached;
+  let resolved;
   try {
-    pluginRequire2.resolve(sdkCoreSpecifier);
-    return true;
+    resolved = pluginRequire2.resolve(sdkCoreSpecifier);
+  } catch {
+    resolved = null;
+  }
+  if (resolved) sdkCorePathByRequire.set(pluginRequire2, resolved);
+  return resolved;
+}
+function hasLinkToOpenClawRoot(linkPath, runtimeRoot) {
+  if (!runtimeRoot) return false;
+  let stat;
+  try {
+    stat = fs.lstatSync(linkPath);
   } catch {
     return false;
   }
+  if (!stat.isSymbolicLink()) return false;
+  let existingTarget;
+  try {
+    existingTarget = fs.realpathSync(linkPath);
+  } catch {
+    return false;
+  }
+  let declaredTarget;
+  try {
+    declaredTarget = fs.readlinkSync(linkPath);
+  } catch {
+    return false;
+  }
+  const declaredAbsolute = path.resolve(path.dirname(linkPath), declaredTarget);
+  const normalizedDeclared = path.normalize(declaredAbsolute);
+  const normalizedExisting = path.normalize(existingTarget);
+  const normalizedRuntimeRoot = path.normalize(path.resolve(runtimeRoot));
+  let declaredResolvesToRuntimeRoot = normalizedDeclared === normalizedRuntimeRoot;
+  if (!declaredResolvesToRuntimeRoot) {
+    try {
+      declaredResolvesToRuntimeRoot = path.normalize(fs.realpathSync(declaredAbsolute)) === normalizedRuntimeRoot;
+    } catch {
+      declaredResolvesToRuntimeRoot = false;
+    }
+  }
+  return declaredResolvesToRuntimeRoot && normalizedExisting === normalizedRuntimeRoot && Boolean(readOpenClawPackageMetadata(path.join(runtimeRoot, "package.json")));
+}
+function hasUsableOpenClawLinkFromRoots(pluginDir2, runtimeRoots) {
+  if (runtimeRoots.length === 0) return false;
+  const linkPaths = unique([
+    path.join(pluginDir2, "node_modules", "openclaw"),
+    path.join(pluginDir2, "..", "node_modules", "openclaw")
+  ]);
+  for (const linkPath of linkPaths) {
+    let stat;
+    try {
+      stat = fs.lstatSync(linkPath);
+    } catch {
+      continue;
+    }
+    if (!stat.isSymbolicLink()) continue;
+    if (runtimeRoots.some((runtimeRoot) => hasLinkToOpenClawRoot(linkPath, runtimeRoot))) {
+      return true;
+    }
+  }
+  return false;
 }
 function ensurePluginNodeModulesLink(pluginDir2, targetRoot) {
   const nodeModulesDir = path.join(pluginDir2, "node_modules");
@@ -952,13 +1064,28 @@ function resolveBncrRuntimeSourceDir(pluginDir2) {
   return direct;
 }
 function ensureBncrOpenClawSdkResolution(pluginDir2, pluginRequire2) {
-  if (canResolveSdkCore(pluginRequire2)) return;
+  const resolvedSdkPath = resolveSdkCorePath(pluginRequire2);
+  if (resolvedSdkPath) return;
+  const runtimeRoots = readTrustedRuntimeRoots();
+  const rootWithSdk = runtimeRoots.find((root) => resolveSdkCorePathFromPackageRoot(root));
+  if (rootWithSdk) {
+    try {
+      ensurePluginNodeModulesLink(pluginDir2, rootWithSdk);
+      if (resolveSdkCorePath(pluginRequire2)) return;
+    } catch (error) {
+      const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      throw new Error(
+        `bncr found ${sdkCoreSpecifier} in the running OpenClaw root ${rootWithSdk}, but could not bind it from ${pluginDir2}. ${detail}`
+      );
+    }
+  }
+  if (hasUsableOpenClawLinkFromRoots(pluginDir2, runtimeRoots)) return;
   let lastError = "";
   const candidates = collectOpenClawCandidates(pluginDir2);
   for (const candidate of candidates) {
     try {
       ensurePluginNodeModulesLink(pluginDir2, candidate);
-      if (canResolveSdkCore(pluginRequire2)) return;
+      if (resolveSdkCorePath(pluginRequire2)) return;
     } catch (error) {
       lastError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
     }
@@ -988,7 +1115,7 @@ function resolvePluginEntryFile() {
 }
 var pluginFile = resolvePluginEntryFile();
 var pluginDir = path2.dirname(pluginFile);
-var pluginRequire = createRequire(pluginFile);
+var pluginRequire = createRequire2(pluginFile);
 var pluginRoot = resolveBncrPluginRoot(pluginFile);
 var runtimeSourceDir = resolveBncrRuntimeSourceDir(pluginDir);
 var runtime = null;

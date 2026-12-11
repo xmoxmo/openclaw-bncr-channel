@@ -6,6 +6,7 @@ import {
   isBncrStopCommandText,
   isBncrWhitelistBareCommandText,
   parseBncrUnsupportedDirectCommand,
+  resolveBncrNativeDebugCommand,
   resolveBncrNativeHelpCommand,
   resolveBncrNativeSessionResetCommand,
   resolveBncrNativeStatusCommand,
@@ -78,6 +79,12 @@ test('parseBncrNativeCommand only recognizes bncr builtin /bncr subcommands, wit
     command: 'verbose',
     raw: '/bncr verbose on',
     body: '/verbose on',
+    argsText: 'on',
+  });
+  assert.deepEqual(parseBncrNativeCommand('/bncr debug on'), {
+    command: 'debug',
+    raw: '/bncr debug on',
+    body: '/debug on',
     argsText: 'on',
   });
 });
@@ -172,6 +179,7 @@ test('resolveBncrNativeHelpCommand returns full help for admin callers', () => {
   assert.match(helpText, /\/bncr new/);
   assert.match(helpText, /\/bncr reset/);
   assert.match(helpText, /\/bncr verbose on\|off\|full/);
+  assert.match(helpText, /\/bncr debug on\|off\|clear\|status/);
   assert.match(helpText, /\/bncr allow \[<agentId>\] \[<SceneId>\]/);
   assert.match(
     helpText,
@@ -200,6 +208,7 @@ test('resolveBncrNativeHelpCommand returns full management help for direct admin
   assert.match(helpText, /\/bncr whoami/);
   assert.match(helpText, /\/bncr new/);
   assert.match(helpText, /\/bncr verbose on\|off\|full/);
+  assert.match(helpText, /\/bncr debug on\|off\|clear\|status/);
   assert.match(helpText, /\/bncr allow \[<agentId>\] \[<SceneId>\]/);
   assert.match(
     helpText,
@@ -446,6 +455,46 @@ test('resolveBncrNativeVerboseCommand handles unknown verbose levels and non-ver
     text: 'Unrecognized verbose level "loud". Valid levels: off, on, full.',
   });
   assert.equal(resolveBncrNativeVerboseCommand(parseBncrNativeCommand('/bncr help')), null);
+});
+
+test('resolveBncrNativeDebugCommand resolves runtime debug override actions', () => {
+  assert.deepEqual(resolveBncrNativeDebugCommand(parseBncrNativeCommand('/bncr debug on'), false), {
+    handled: true,
+    override: true,
+    text: 'Debug logging enabled temporarily.',
+  });
+  assert.deepEqual(resolveBncrNativeDebugCommand(parseBncrNativeCommand('/bncr debug off'), true), {
+    handled: true,
+    override: false,
+    text: 'Debug logging disabled temporarily.',
+  });
+  assert.deepEqual(
+    resolveBncrNativeDebugCommand(parseBncrNativeCommand('/bncr debug clear'), true),
+    {
+      handled: true,
+      clearOverride: true,
+      text: 'Debug override cleared; config value restored.',
+    },
+  );
+  assert.deepEqual(
+    resolveBncrNativeDebugCommand(parseBncrNativeCommand('/bncr debug status'), true, false),
+    {
+      handled: true,
+      text: 'Debug logging: off (source: override)',
+    },
+  );
+  assert.deepEqual(
+    resolveBncrNativeDebugCommand(parseBncrNativeCommand('/bncr debug status'), true),
+    {
+      handled: true,
+      text: 'Debug logging: on (source: config)',
+    },
+  );
+  assert.deepEqual(resolveBncrNativeDebugCommand(parseBncrNativeCommand('/bncr debug loud')), {
+    handled: true,
+    text: 'Unrecognized debug action "loud". Valid actions: off, on, clear, status.',
+  });
+  assert.equal(resolveBncrNativeDebugCommand(parseBncrNativeCommand('/bncr verbose on')), null);
 });
 
 test('parseSceneAdminCommand parses allow deny revoke bind mode and list commands', () => {

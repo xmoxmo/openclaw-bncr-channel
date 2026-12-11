@@ -139,6 +139,7 @@ export function buildRegisterTraceEntry(args: {
   pluginVersion: string | null;
   stack: string;
 }): RegisterTraceEntry {
+  const source = args.source || 'unknown';
   return {
     ts: args.ts,
     bridgeId: args.bridgeId,
@@ -148,7 +149,7 @@ export function buildRegisterTraceEntry(args: {
     apiRebound: args.apiRebound,
     apiInstanceId: args.apiInstanceId,
     registryFingerprint: args.registryFingerprint,
-    source: args.source,
+    source,
     pluginVersion: args.pluginVersion,
     stack: args.stack,
     stackBucket: classifyRegisterTrace(args.stack),

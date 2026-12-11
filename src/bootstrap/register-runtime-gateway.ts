@@ -135,6 +135,33 @@ export function createBncrGatewayMethodRegistry(runtime: {
     }
   };
 
+  // Host gateway methods must stay fail-closed synchronously. Only the bridge
+  // dispatcher work moves to a microtask so a busy bridge cannot monopolize
+  // the host callback stack; lifecycle and bridge availability checks remain
+  // unchanged on the synchronous path.
+  const dispatchGatewayMethodDeferred = (
+    name: BncrGatewayMethodName,
+    opts: BridgeGatewayHandlerContext,
+    registryFingerprint?: string,
+  ) => {
+    const gatewayRuntime = runtime.getGatewayRuntime();
+    const declaration = registryFingerprint
+      ? gatewayRuntime.registryDeclarations?.get(registryFingerprint)
+      : undefined;
+    const lifecycleFailed = gatewayRuntime.lifecycle?.active?.phase === 'failed';
+    const declarationFailed = declaration?.registration === 'failed';
+    const dispatchAllowed = declaration
+      ? declaration.state !== 'retired' && !declarationFailed && !lifecycleFailed
+      : !gatewayRuntime.lifecycle?.active;
+    if (registryFingerprint && !dispatchAllowed) {
+      throw new Error(`bncr lifecycle registry is inactive for ${name}`);
+    }
+    if (!gatewayRuntime.currentBridge) {
+      throw new Error(`bncr gateway runtime unavailable for ${name}`);
+    }
+    return Promise.resolve().then(() => dispatchGatewayMethod(name, opts, registryFingerprint));
+  };
+
   const mirrorGatewayMethodForMockApi = (
     api: OpenClawPluginApiWithGatewayMirror,
     name: BncrGatewayMethodName,
@@ -144,7 +171,7 @@ export function createBncrGatewayMethodRegistry(runtime: {
     api.methods.push({
       name,
       handler: (opts) =>
-        dispatchGatewayMethod(
+        dispatchGatewayMethodDeferred(
           name,
           opts,
           runtime.getRegisterMeta(api).registryFingerprint || runtime.getRegistryFingerprint(api),
@@ -176,7 +203,7 @@ export function createBncrGatewayMethodRegistry(runtime: {
       return;
     }
     api.registerGatewayMethod(name, (opts: BridgeGatewayHandlerContext) =>
-      dispatchGatewayMethod(name, opts, registryFingerprint),
+      dispatchGatewayMethodDeferred(name, opts, registryFingerprint),
     );
     mirrorGatewayMethodForMockApi(api, name);
     registryMethods.add(name);

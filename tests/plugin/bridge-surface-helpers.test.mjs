@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-
+import { clearBncrDebugOverride, setBncrDebugOverride } from '../../src/core/logging.ts';
 import {
   buildBridgeDrainTriggers,
   buildBridgeLifecycleMarkers,
@@ -207,4 +207,45 @@ test('bridge support runtime centralizes save scheduling debug flag and canonica
   assert.equal(flushed, 0);
   assert.equal(logs.length > 0, true);
   assert.equal(warnings.length, 1);
+});
+
+test('bridge support runtime preserves runtime debug override across config sync', async () => {
+  clearBncrDebugOverride();
+  let verbose = false;
+  const logs = [];
+  const runtime = createBridgeSupportRuntime({
+    isStopped: () => false,
+    hasSaveTimer: () => false,
+    setSaveTimer: () => {},
+    flushState: async () => {},
+    normalizeAccountId: (accountId) => String(accountId || '').trim(),
+    getCounterValue: (map, accountId) => map.get(accountId) || 0,
+    getRuntimeConfig: () => ({ channels: { bncr: { debug: { verbose: false } } } }),
+    channelId: 'bncr',
+    readCurrentCanonicalAgentId: () => null,
+    resolveAgentRoute: () => ({ agentId: 'orion' }),
+    readCachedCanonicalAgentId: () => null,
+    writeCachedCanonicalAgentId: () => {},
+    logInfo: (scope, message, options) => logs.push([scope, message, options]),
+    logWarn: () => {},
+    readDebugVerbose: () => verbose,
+    writeDebugVerbose: (value) => {
+      verbose = value;
+    },
+  });
+
+  await runtime.refreshDebugFlagFromConfig({ forceLog: true });
+  assert.equal(verbose, false);
+
+  setBncrDebugOverride(true);
+  await runtime.syncDebugFlag();
+  assert.equal(verbose, true, 'runtime override must survive config sync');
+
+  setBncrDebugOverride(false);
+  await runtime.syncDebugFlag();
+  assert.equal(verbose, false, 'runtime override must force debug off even when config is on');
+
+  clearBncrDebugOverride();
+  await runtime.syncDebugFlag();
+  assert.equal(verbose, false, 'clear must restore the configured value');
 });

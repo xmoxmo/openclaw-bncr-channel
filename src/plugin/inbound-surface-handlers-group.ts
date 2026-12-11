@@ -112,7 +112,12 @@ export function createBncrInboundSurfaceHandlersGroup(runtime: {
     reason?: string;
   }) => void;
   enqueuePersistentInbound?:
-    | ((args: { queueKey: string; accountId: string; payloadJson: string }) => {
+    | ((args: {
+        queueKey: string;
+        accountId: string;
+        payloadJson: string;
+        dispatchLaneKey?: string | null;
+      }) => {
         ok: boolean;
         duplicate?: boolean;
         error?: string;

@@ -647,7 +647,7 @@ test('bncr failed lifecycle blocks shadow registry gateway methods', async () =>
     const bridge = runtime.currentBridge;
     assert.ok(bridge);
     bridge.handleConnect = () => ({ ok: true });
-    assert.deepEqual(getRegisteredMethod(api2, 'bncr.connect')({}), { ok: true });
+    assert.deepEqual(await getRegisteredMethod(api2, 'bncr.connect')({}), { ok: true });
 
     bridge.stopService = async () => {
       throw new Error('stop failed');

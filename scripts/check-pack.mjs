@@ -161,6 +161,7 @@ const requiredSourceFiles = [
   'src/plugin/inbound-acceptance.ts',
   'src/plugin/inbound-surface-handlers-group.ts',
   'src/plugin/inbound-handlers.ts',
+  'src/plugin/inbound-queue-lane.ts',
   'src/plugin/message-ack-runtime.ts',
   'src/plugin/message-policy.ts',
   'src/plugin/message-send.ts',

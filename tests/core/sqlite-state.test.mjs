@@ -180,7 +180,7 @@ test('createBncrSqliteStateDatabase creates schema and reports json store mode',
     assert.equal((await stat(dbPath)).mode & 0o777, 0o600);
     assert.equal(db.getStoreMode(), null);
     const checksumRows = validateSqliteMigrationChecksums(db.getPath());
-    assert.equal(checksumRows.length, 9);
+    assert.equal(checksumRows.length, 10);
     assert.match(checksumRows[0], /^1:[0-9a-f]{64}$/);
     assert.match(checksumRows[1], /^2:[0-9a-f]{64}$/);
     assert.match(checksumRows[2], /^3:[0-9a-f]{64}$/);

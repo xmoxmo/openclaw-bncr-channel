@@ -29,6 +29,7 @@ function enqueue(db, queueKey, overrides = {}) {
   return db.inboundQueue.enqueue({
     queueKey,
     accountId: overrides.accountId ?? 'Primary',
+    dispatchLaneKey: overrides.dispatchLaneKey,
     payloadJson: overrides.payloadJson ?? JSON.stringify({ msgId: queueKey }),
   });
 }
@@ -96,23 +97,42 @@ test('inbound queue recovers stale in-flight rows at startup', async () => {
   });
 });
 
-test('inbound queue skips accounts with active claims', async () => {
+test('inbound queue skips dispatch lanes with active claims', async () => {
   await withDatabase((db) => {
-    enqueue(db, 'queue-1', { accountId: 'Primary' });
-    enqueue(db, 'queue-2', { accountId: 'Primary' });
-    enqueue(db, 'queue-3', { accountId: 'Other' });
+    enqueue(db, 'queue-1', { accountId: 'Primary', dispatchLaneKey: 'Primary\u0000session-a' });
+    enqueue(db, 'queue-2', { accountId: 'Primary', dispatchLaneKey: 'Primary\u0000session-a' });
+    enqueue(db, 'queue-3', { accountId: 'Primary', dispatchLaneKey: 'Primary\u0000session-b' });
 
     const first = db.inboundQueue.claimNext('owner-1', []);
     assert.equal(first?.queueKey, 'queue-1');
     assert.equal(db.inboundQueue.markProcessing(first.id, 'owner-1'), true);
 
-    const skipped = db.inboundQueue.claimNext('owner-1', [first.accountId]);
+    const skipped = db.inboundQueue.claimNext('owner-1', [first.dispatchLaneKey]);
     assert.equal(skipped?.queueKey, 'queue-3');
     assert.equal(db.inboundQueue.markProcessing(skipped.id, 'owner-1'), true);
 
     assert.equal(db.inboundQueue.markCompleted(first.id, 'owner-1'), true);
     const next = db.inboundQueue.claimNext('owner-1', []);
     assert.equal(next?.queueKey, 'queue-2');
+  });
+});
+
+test('legacy inbound queue rows expose an empty dispatch lane', async () => {
+  await withDatabase((db) => {
+    enqueue(db, 'legacy-1');
+    const row = db.inboundQueue.list()[0];
+    assert.ok(row);
+    assert.equal(row.dispatchLaneKey, null);
+    const claimed = db.inboundQueue.claimNext('owner-1', ['Primary\u0000busy']);
+    assert.equal(claimed?.queueKey, 'legacy-1');
+  });
+});
+
+test('claimNext skips legacy rows by account fallback lane', async () => {
+  await withDatabase((db) => {
+    enqueue(db, 'legacy-lane-a');
+    const claimed = db.inboundQueue.claimNext('owner-1', ['Primary']);
+    assert.equal(claimed, null);
   });
 });
 

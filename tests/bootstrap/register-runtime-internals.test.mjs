@@ -81,7 +81,7 @@ test('register runtime gateway registry deduplicates per api and registry finger
   assert.match(calls[1], /already registered on this api/);
 });
 
-test('gateway method handlers resolve the latest process dispatcher generation', () => {
+test('gateway method handlers resolve the latest process dispatcher generation', async () => {
   const methodNames = [
     'bncr.connect',
     'bncr.inbound',
@@ -120,13 +120,52 @@ test('gateway method handlers resolve the latest process dispatcher generation',
   });
 
   registry.ensureGatewayMethodRegistered(api, 'bncr.connect', () => {});
-  assert.equal(api.methods[0].handler({}), 'generation-1');
+  assert.equal(await api.methods[0].handler({}), 'generation-1');
 
   gatewayRuntime.gatewayMethodDispatchers = createDispatchers('generation-2');
-  assert.equal(api.methods[0].handler({}), 'generation-2');
+  assert.equal(await api.methods[0].handler({}), 'generation-2');
 });
 
-test('gateway diagnostics attach lifecycle observation without breaking the payload contract', () => {
+test('gateway method handlers defer dispatcher work to a microtask', async () => {
+  const order = [];
+  const gatewayRuntime = {
+    currentBridge: { getBridgeId: () => 'bridge-1', gatewayPid: 123 },
+    registeredMethodsByRegistry: new Map(),
+    registryDeclarations: new Map(),
+  };
+  const registry = createBncrGatewayMethodRegistry({
+    getRegisterMeta: () => ({ methods: new Set(), registryFingerprint: 'svc:chn:mth' }),
+    getRegistryFingerprint: () => 'svc:chn:mth',
+    getGatewayRuntime: () => gatewayRuntime,
+    gatewayMethodDispatchers: {
+      'bncr.connect': (() => {
+        const dispatcher = () => {
+          order.push('dispatch');
+          return 'deferred';
+        };
+        return dispatcher;
+      })(),
+    },
+    getBridgeRegisterStateCarrier: (bridge) => bridge,
+  });
+  const api = {
+    methods: [],
+    registerGatewayMethod(name, handler) {
+      this.methods.push({ name, handler });
+    },
+  };
+
+  registry.ensureGatewayMethodRegistered(api, 'bncr.connect', () => {});
+  const result = api.methods[0].handler({});
+  order.push('handler-return');
+
+  assert.equal(result instanceof Promise, true);
+  assert.deepEqual(order, ['handler-return']);
+  assert.equal(await result, 'deferred');
+  assert.deepEqual(order, ['handler-return', 'dispatch']);
+});
+
+test('gateway diagnostics attach lifecycle observation without breaking the payload contract', async () => {
   const calls = [];
   let observation = { phase: 'ready' };
   let observationUnavailable = false;
@@ -160,7 +199,7 @@ test('gateway diagnostics attach lifecycle observation without breaking the payl
   };
 
   registry.ensureGatewayMethodRegistered(api, 'bncr.diagnostics', () => {});
-  api.methods[0].handler({ respond: (...args) => calls.push(args) });
+  await api.methods[0].handler({ respond: (...args) => calls.push(args) });
   assert.deepEqual(calls[0][1], {
     marker: 'diagnostics',
     lifecycleObservation: { phase: 'ready' },
@@ -168,7 +207,7 @@ test('gateway diagnostics attach lifecycle observation without breaking the payl
 
   observation = null;
   observationUnavailable = true;
-  api.methods[0].handler({ respond: (...args) => calls.push(args) });
+  await api.methods[0].handler({ respond: (...args) => calls.push(args) });
   assert.deepEqual(calls[1][1], {
     marker: 'diagnostics',
     lifecycleObservation: null,
@@ -260,7 +299,7 @@ test('register runtime registers the client RPC response method', () => {
   );
 });
 
-test('register runtime allows shadow method dispatch but blocks retired registries', () => {
+test('register runtime allows shadow method dispatch but blocks retired registries', async () => {
   const gatewayRuntime = {
     currentBridge: { getBridgeId: () => 'bridge-1', gatewayPid: 123 },
     registeredMethodsByRegistry: new Map(),
@@ -309,8 +348,8 @@ test('register runtime allows shadow method dispatch but blocks retired registri
   const shadowApi = createApi('shadow-registry');
   const retiredApi = createApi('retired-registry');
 
-  assert.deepEqual(activeApi.methods[0].handler({ source: 'active' }), { source: 'active' });
-  assert.deepEqual(shadowApi.methods[0].handler({ source: 'shadow' }), { source: 'shadow' });
+  assert.deepEqual(await activeApi.methods[0].handler({ source: 'active' }), { source: 'active' });
+  assert.deepEqual(await shadowApi.methods[0].handler({ source: 'shadow' }), { source: 'shadow' });
   assert.throws(
     () => retiredApi.methods[0].handler({}),
     /lifecycle registry is inactive for bncr\.connect/,
@@ -530,7 +569,7 @@ test('gateway method error emits summary always and detailed JSON only in debug 
   registry.ensureGatewayMethodRegistered(api, 'bncr.connect', () => {});
 
   const { error: errors } = await withConsoleCapture('error', async ({ error }) => {
-    assert.throws(() => api.methods[0].handler({}), /boom-connect/);
+    await assert.rejects(api.methods[0].handler({}), /boom-connect/);
     return { error };
   });
 

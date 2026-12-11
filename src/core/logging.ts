@@ -37,6 +37,24 @@ type DebugGate = () => boolean;
 
 type ConsoleMethod = 'log' | 'warn' | 'error';
 
+let bncrDebugOverride: boolean | null = null;
+
+export function setBncrDebugOverride(value: boolean): void {
+  bncrDebugOverride = value;
+}
+
+export function clearBncrDebugOverride(): void {
+  bncrDebugOverride = null;
+}
+
+export function getBncrDebugOverride(): boolean | null {
+  return bncrDebugOverride;
+}
+
+export function resolveBncrDebugEnabled(configValue: boolean): boolean {
+  return bncrDebugOverride ?? configValue;
+}
+
 function resolveConsoleMethod(level: BncrLogLevel): ConsoleMethod {
   switch (level) {
     case 'warn':

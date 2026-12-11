@@ -192,6 +192,7 @@ const requiredSourceFiles = [
   'src/plugin/gateway-runtime.ts',
   'src/plugin/inbound-acceptance.ts',
   'src/plugin/inbound-handlers.ts',
+  'src/plugin/inbound-queue-lane.ts',
   'src/plugin/inbound-surface-handlers-group.ts',
   'src/plugin/media-dedupe-runtime.ts',
   'src/plugin/media-orchestrators-runtime-group.ts',

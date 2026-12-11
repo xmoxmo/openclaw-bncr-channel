@@ -1474,8 +1474,7 @@ export function createBncrStateStore(runtime: {
       if (!sqliteState) return null;
       return sqliteState.inboundQueue.enqueue(input);
     },
-    claimNext: (owner, skipAccounts) =>
-      sqliteState?.inboundQueue.claimNext(owner, skipAccounts) ?? null,
+    claimNext: (owner, skipLanes) => sqliteState?.inboundQueue.claimNext(owner, skipLanes) ?? null,
     markProcessing: (id, owner) => sqliteState?.inboundQueue.markProcessing(id, owner) ?? false,
     markFailed: (id, error, owner) =>
       sqliteState?.inboundQueue.markFailed(id, error, owner) ?? { attempts: 0, terminal: false },

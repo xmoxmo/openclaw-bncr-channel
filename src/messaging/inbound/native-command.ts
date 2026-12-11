@@ -26,6 +26,13 @@ export type NativeVerboseCommand = {
   text: string;
 };
 
+export type NativeDebugCommand = {
+  handled: true;
+  override?: boolean;
+  clearOverride?: boolean;
+  text: string;
+};
+
 export type NativeHelpCommandOptions = {
   isAdmin?: boolean;
   peerKind?: 'direct' | 'group';
@@ -125,6 +132,7 @@ export const BNCR_NATIVE_COMMANDS = new Set([
   'status',
   'whoami',
   'verbose',
+  'debug',
   'allow',
   'deny',
   'bind',
@@ -230,6 +238,7 @@ const BNCR_HELP_SECTIONS = [
       { label: '/bncr new', scopes: ['admin', 'direct'] },
       { label: '/bncr reset', scopes: ['admin', 'direct'] },
       { label: '/bncr verbose on|off|full', scopes: ['admin', 'direct'] },
+      { label: '/bncr debug on|off|clear|status', scopes: ['admin'] },
     ],
   },
   {
@@ -419,5 +428,38 @@ export function resolveBncrNativeVerboseCommand(
   return {
     handled: true,
     text: `Unrecognized verbose level "${rawLevel}". Valid levels: off, on, full.`,
+  };
+}
+
+export function resolveBncrNativeDebugCommand(
+  command: NativeCommand,
+  configValue = false,
+  override: boolean | null = null,
+): NativeDebugCommand | null {
+  if (command.command !== 'debug') return null;
+  const action = String(command.argsText || '')
+    .trim()
+    .toLowerCase();
+  if (action === 'on') {
+    return { handled: true, override: true, text: 'Debug logging enabled temporarily.' };
+  }
+  if (action === 'off') {
+    return { handled: true, override: false, text: 'Debug logging disabled temporarily.' };
+  }
+  if (action === 'clear') {
+    return {
+      handled: true,
+      clearOverride: true,
+      text: 'Debug override cleared; config value restored.',
+    };
+  }
+  if (!action || action === 'status') {
+    const enabled = override ?? configValue;
+    const source = override === null ? 'config' : 'override';
+    return { handled: true, text: `Debug logging: ${enabled ? 'on' : 'off'} (source: ${source})` };
+  }
+  return {
+    handled: true,
+    text: `Unrecognized debug action "${action}". Valid actions: off, on, clear, status.`,
   };
 }

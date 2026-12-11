@@ -173,6 +173,7 @@ import {
   INBOUND_QUEUE_BUSY_RETRY_DELAY_MS,
   INBOUND_QUEUE_WORKER_BATCH_LIMIT,
   INBOUND_QUEUE_WORKER_INTERVAL_MS,
+  INBOUND_QUEUE_WORKER_MAX_ACTIVE_LANES,
   MAX_ACCOUNT_ACTIVITY_ENTRIES,
   MAX_DEAD_LETTER_ENTRIES,
   MAX_EARLY_FILE_ACKS,
@@ -224,6 +225,7 @@ import {
 import { createBncrFileTransferRuntimeGroup } from './plugin/file-transfer-runtime-group.ts';
 import { BNCR_GATEWAY_METHODS } from './plugin/gateway-methods.ts';
 import { prepareBncrInboundAcceptance } from './plugin/inbound-acceptance.ts';
+import { buildLegacyInboundQueueLaneKey } from './plugin/inbound-queue-lane.ts';
 import { createBncrInboundSurfaceHandlersGroup } from './plugin/inbound-surface-handlers-group.ts';
 import { createBncrMediaOrchestratorsRuntimeGroup } from './plugin/media-orchestrators-runtime-group.ts';
 import { BNCR_CHANNEL_META } from './plugin/meta.ts';
@@ -238,7 +240,7 @@ import {
 } from './plugin/runtime-diagnostics-snapshot.ts';
 import { buildRouteSceneKey, resolveSceneRecord } from './plugin/scene-registry.ts';
 import { BNCR_SETUP_SURFACE } from './plugin/setup.ts';
-import type { BncrHistoryShardRow } from './plugin/sqlite-state.ts';
+import type { BncrHistoryShardRow, BncrInboundQueueRow } from './plugin/sqlite-state.ts';
 import { prepareBncrStateDirectory } from './plugin/state-path-migration.ts';
 import { createBncrStateTransientRuntimeGroup } from './plugin/state-transient-runtime-group.ts';
 import { createBncrTargetStatusRuntimeGroup } from './plugin/target-status-runtime-group.ts';
@@ -456,7 +458,7 @@ class BncrBridgeRuntime {
   private historyShardWorkerRunning = false;
   private inboundQueueWorkerTimer: NodeJS.Timeout | null = null;
   private inboundQueueWorkerRunning = false;
-  private inboundQueueWorkerAccounts = new Set<string>();
+  private inboundQueueWorkerLanes = new Set<string>();
   private pushDrainRunningAccounts = new Set<string>();
   private pushDrainRunningSinceByAccount = new Map<string, number>();
   private pushDrainStuckWarnedAtByAccount = new Map<string, number>();
@@ -742,12 +744,18 @@ class BncrBridgeRuntime {
     registryFingerprint?: string;
   }) {
     const ts = now();
-    const stack = String(new Error().stack || '')
-      .split('\n')
-      .slice(2, 7)
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .join(' <- ');
+    // The register path is synchronous on the Gateway event loop. Capture a
+    // synthetic stack only when a drift snapshot will actually be retained;
+    // the warmup window is pure bounded bookkeeping and never needs it.
+    const shouldCaptureStack = Date.now() - this.startedAt > REGISTER_WARMUP_WINDOW_MS;
+    const stack = shouldCaptureStack
+      ? String(new Error().stack || '')
+          .split('\n')
+          .slice(2, 7)
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .join(' <- ')
+      : '';
     const state = this.getRegisterTraceRuntimeState();
     const { trace, capturedDriftSnapshot } = noteRegisterTraceRuntime({
       state,
@@ -1464,50 +1472,106 @@ class BncrBridgeRuntime {
     this.inboundQueueWorkerRunning = true;
     const owner = `${this.bridgeId}:${Date.now()}:${Math.random().toString(16).slice(2, 8)}`;
     try {
-      for (let i = 0; i < INBOUND_QUEUE_WORKER_BATCH_LIMIT; i += 1) {
-        const row = this.stateStore.inboundQueue.claimNext(
-          owner,
-          Array.from(this.inboundQueueWorkerAccounts),
-        );
-        if (!row) break;
-        this.inboundQueueWorkerAccounts.add(row.accountId);
-        try {
-          let payload: unknown;
-          try {
-            payload = JSON.parse(row.payloadJson);
-          } catch (error) {
-            this.stateStore.inboundQueue.markFailed(row.id, error, owner);
-            continue;
-          }
-          this.stateStore.inboundQueue.markProcessing(row.id, owner);
-          await this.runBackgroundDetached(() => this.dispatchPersistentInbound(payload));
-          this.stateStore.inboundQueue.markCompleted(row.id, owner);
-          this.logInfo('inbound-queue', `completed|id=${row.id}|accountId=${row.accountId}`, {
-            debugOnly: true,
+      let dispatched = 0;
+      const activeTasks = new Set<Promise<void>>();
+      while (dispatched < INBOUND_QUEUE_WORKER_BATCH_LIMIT && !this.stopped) {
+        while (
+          dispatched < INBOUND_QUEUE_WORKER_BATCH_LIMIT &&
+          this.inboundQueueWorkerLanes.size < INBOUND_QUEUE_WORKER_MAX_ACTIVE_LANES
+        ) {
+          const row = this.stateStore.inboundQueue.claimNext(
+            owner,
+            Array.from(this.inboundQueueWorkerLanes),
+          );
+          if (!row) break;
+          const laneKey =
+            row.dispatchLaneKey ??
+            buildLegacyInboundQueueLaneKey({
+              accountId: row.accountId,
+              queueKey: row.queueKey,
+            });
+          this.inboundQueueWorkerLanes.add(laneKey);
+          dispatched += 1;
+          this.logInfoJson(
+            'inbound-queue',
+            'claim',
+            {
+              id: row.id,
+              queueKey: row.queueKey,
+              accountId: row.accountId,
+              laneKey,
+              legacyLane: !row.dispatchLaneKey,
+              activeLanes: this.inboundQueueWorkerLanes.size,
+            },
+            { debugOnly: true },
+          );
+          const task = this.processInboundQueueRow(row, laneKey, owner).finally(() => {
+            activeTasks.delete(task);
           });
-        } catch (error) {
-          if (this.isRetryableInboundQueueError(error)) {
-            this.stateStore.inboundQueue.defer(
-              row.id,
-              INBOUND_QUEUE_BUSY_RETRY_DELAY_MS,
-              error,
-              owner,
-            );
-          } else {
-            const result = this.stateStore.inboundQueue.markFailed(row.id, error, owner);
-            this.logWarn(
-              'inbound-queue',
-              `failed|id=${row.id}|accountId=${row.accountId}|attempts=${result.attempts}|terminal=${result.terminal}|error=${String(error)}`,
-            );
-          }
-        } finally {
-          this.inboundQueueWorkerAccounts.delete(row.accountId);
+          activeTasks.add(task);
         }
+        if (activeTasks.size === 0) break;
+        await Promise.race(activeTasks);
+        if (this.inboundQueueWorkerLanes.size >= INBOUND_QUEUE_WORKER_MAX_ACTIVE_LANES) break;
       }
+      await Promise.all(activeTasks);
     } catch (error) {
       this.logWarn('inbound-queue', `worker tick failed: ${String(error)}`);
     } finally {
       this.inboundQueueWorkerRunning = false;
+    }
+  }
+
+  private async processInboundQueueRow(
+    row: BncrInboundQueueRow,
+    laneKey: string,
+    owner: string,
+  ): Promise<void> {
+    try {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(row.payloadJson);
+      } catch (error) {
+        this.stateStore.inboundQueue.markFailed(row.id, error, owner);
+        return;
+      }
+      this.stateStore.inboundQueue.markProcessing(row.id, owner);
+      this.logInfoJson(
+        'inbound-queue',
+        'dispatch-start',
+        {
+          id: row.id,
+          accountId: row.accountId,
+          laneKey,
+          owner,
+        },
+        { debugOnly: true },
+      );
+      await this.runBackgroundDetached(() => this.dispatchPersistentInbound(payload));
+      this.stateStore.inboundQueue.markCompleted(row.id, owner);
+      this.logInfoJson(
+        'inbound-queue',
+        'dispatch-complete',
+        {
+          id: row.id,
+          accountId: row.accountId,
+          laneKey,
+          owner,
+        },
+        { debugOnly: true },
+      );
+    } catch (error) {
+      if (this.isRetryableInboundQueueError(error)) {
+        this.stateStore.inboundQueue.defer(row.id, INBOUND_QUEUE_BUSY_RETRY_DELAY_MS, error, owner);
+      } else {
+        const result = this.stateStore.inboundQueue.markFailed(row.id, error, owner);
+        this.logWarn(
+          'inbound-queue',
+          `failed|id=${row.id}|accountId=${row.accountId}|attempts=${result.attempts}|terminal=${result.terminal}|error=${String(error)}`,
+        );
+      }
+    } finally {
+      this.inboundQueueWorkerLanes.delete(laneKey);
     }
   }
 

@@ -221,10 +221,13 @@ openclaw config get channels.bncr.mediaMaxMb
 /bncr new
 /bncr reset
 /bncr verbose on|off|full
+/bncr debug on|off|clear|status
 /stop
 ```
 
 `/stop` 只支持精确写法，不支持 `/stop@bot`、`/stop extra` 等变体。
+
+`/bncr debug` 是管理员用的临时调试开关，只影响当前进程内存：`on` 立即开启 debug 日志，`off` 立即关闭，`clear` 恢复配置文件值，`status` 查看当前值和来源，运行日志中会同步打印一条常显 `debug runtime override ...`。它不写配置、不写数据库；网关重启或插件重载后自动回到 `channels.bncr.debug.verbose`。
 
 ### 场景管理
 
@@ -421,7 +424,7 @@ openclaw gateway health
 openclaw bncr --help
 ```
 
-如需查看 Bncr 运行状态，可使用 `/bncr status`。如需排查连接、ACK、队列或媒体问题，再开启 `channels.bncr.debug.verbose` 后重启网关。
+如需查看 Bncr 运行状态，可使用 `/bncr status`。如需临时排查连接、ACK、队列或媒体问题，管理员可发送 `/bncr debug on`，排查后发送 `/bncr debug clear`；长期开启仍可配置 `channels.bncr.debug.verbose` 后重启网关。
 
 ## 目标地址
 

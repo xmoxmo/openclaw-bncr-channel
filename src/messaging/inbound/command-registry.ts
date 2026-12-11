@@ -1,5 +1,10 @@
 import { describeMissingPublicAgentFromIds } from '../../core/agent-surface.ts';
-import { emitBncrLogLine } from '../../core/logging.ts';
+import {
+  clearBncrDebugOverride,
+  emitBncrLogLine,
+  getBncrDebugOverride,
+  setBncrDebugOverride,
+} from '../../core/logging.ts';
 import type { BncrSessionNodeStatus } from '../../openclaw/session-node-status.ts';
 import {
   assertBncrSessionResetOwnership,
@@ -11,11 +16,13 @@ import type { BncrEnqueueFromReply, BncrRememberSessionRoute } from './contracts
 import type { ParsedInbound } from './dispatch-prep.ts';
 import {
   type NativeCommand,
+  type NativeDebugCommand,
   type NativeHelpCommand,
   type NativeSessionResetCommand,
   type NativeStatusCommand,
   type NativeVerboseCommand,
   type NativeWhoamiCommand,
+  resolveBncrNativeDebugCommand,
   resolveBncrNativeHelpCommand,
   resolveBncrNativeSessionResetCommand,
   resolveBncrNativeStatusCommand,
@@ -430,6 +437,41 @@ const LOCAL_COMMAND_HANDLERS: LocalCommandHandler[] = [
           ...ctx.sessionIdentityPatch,
           ...(verbose.verboseLevel ? { verboseLevel: verbose.verboseLevel } : {}),
         },
+      });
+      return handled(ctx);
+    },
+  },
+  {
+    id: 'debug',
+    logKind: () => 'debug',
+    gate: (ctx) =>
+      !ctx.effectiveIsAdmin
+        ? { action: 'reject', mode: ctx.peer.kind !== 'group' ? 'reply' : 'silent' }
+        : { action: 'allow' },
+    parse: (ctx) => {
+      const debug = resolveBncrNativeDebugCommand(
+        ctx.command,
+        ctx.nativeCommandDebugEnabled,
+        getBncrDebugOverride(),
+      );
+      return debug ? { matched: true, valid: true, data: debug } : { matched: false };
+    },
+    run: async (ctx, parsed) => {
+      const debug = (parsed as { data: NativeDebugCommand }).data;
+      logSummary(ctx, 'debug', 'handled');
+      if (debug.override !== undefined) setBncrDebugOverride(debug.override);
+      if (debug.clearOverride === true) clearBncrDebugOverride();
+      const nextOverride = getBncrDebugOverride();
+      emitBncrLogLine(
+        'info',
+        `[bncr] debug runtime override ${nextOverride === null ? 'cleared' : String(nextOverride)}`,
+      );
+      ctx.rememberSessionRoute(ctx.baseSessionKey, ctx.accountId, ctx.route);
+      await ctx.enqueueFromReply({
+        accountId: ctx.accountId,
+        sessionKey: ctx.sessionKey,
+        route: ctx.route,
+        payload: { text: debug.text, replyToId: ctx.msgId || undefined },
       });
       return handled(ctx);
     },
