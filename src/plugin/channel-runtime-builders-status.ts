@@ -84,6 +84,7 @@ export function buildBncrBridgeSurfaceHandlersRuntime(deps: {
   }) => void;
   flushOnConnect: (accountId: string) => void;
   flushOnActivity: (accountId: string) => void;
+  wakeInboundQueueWorkerFromHeartbeat: () => void;
   shouldIgnoreStaleEvent: (args: {
     kind:
       | 'activity'

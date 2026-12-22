@@ -85,7 +85,14 @@ export async function dispatchBncrInbound(params: {
   enqueueFromReply: BncrEnqueueFromReply;
   setInboundActivity: (accountId: string, at: number) => void;
   scheduleSave: () => void;
-  /** Wipe every stored artifact for one pruned scene session. */
+  /** Requeue a command fallback as an ordinary per-session agent turn. */
+  enqueueFallbackAgentTurn?: (args: { sessionKey?: string | null }) => void;
+  /** Session key accepted at inbound enqueue time, reused by command lane fallback. */
+  acceptedSessionKey?: string | null;
+  /** Set on the requeued row so the agent turn never re-enters command handling. */
+  pipelineCommandFallback?: boolean;
+  /** Command row that parsed to no command and must run as an agent turn. */
+  pipelineCommandToAgent?: boolean;
   purgeSceneSession?: (args: {
     sceneKey: string;
     agentId: string;
@@ -129,6 +136,10 @@ export async function dispatchBncrInbound(params: {
     enqueueFromReply,
     setInboundActivity,
     scheduleSave,
+    enqueueFallbackAgentTurn,
+    acceptedSessionKey,
+    pipelineCommandFallback,
+    pipelineCommandToAgent,
     purgeSceneSession,
     clearClientSceneState,
     listClientSceneState,
@@ -140,26 +151,28 @@ export async function dispatchBncrInbound(params: {
   let shouldDispatch = initialShouldDispatch || forceSilentHistoryFlush;
   const currentTurn = initialShouldDispatch === true && forceSilentHistoryFlush !== true;
 
-  const nativeCommand = await handleBncrNativeCommand({
-    api,
-    channelId,
-    cfg,
-    parsed,
-    canonicalAgentId,
-    resolvedAgentId,
-    sceneRegistry,
-    defaultAdminAgentId,
-    defaultPublicAgentId,
-    now,
-    rememberSessionRoute,
-    enqueueFromReply,
-    purgeSceneSession,
-    scheduleSave,
-    clearClientSceneState,
-    listClientSceneState,
-    refreshSceneRegistryFromStore,
-    logger,
-  });
+  const nativeCommand = pipelineCommandFallback
+    ? ({ handled: false } as const)
+    : await handleBncrNativeCommand({
+        api,
+        channelId,
+        cfg,
+        parsed,
+        canonicalAgentId,
+        resolvedAgentId,
+        sceneRegistry,
+        defaultAdminAgentId,
+        defaultPublicAgentId,
+        now,
+        rememberSessionRoute,
+        enqueueFromReply,
+        purgeSceneSession,
+        scheduleSave,
+        clearClientSceneState,
+        listClientSceneState,
+        refreshSceneRegistryFromStore,
+        logger,
+      });
   if (nativeCommand.handled && !nativeCommand.fallbackToAgent) {
     const inboundAt = Date.now();
     setInboundActivity(accountId, inboundAt);
@@ -167,6 +180,41 @@ export async function dispatchBncrInbound(params: {
     return {
       accountId,
       sessionKey: nativeCommand.sessionKey,
+      taskKey: extracted.taskKey ?? null,
+      msgId: msgId ?? null,
+    };
+  }
+  if (nativeCommand.handled && nativeCommand.fallbackToAgent === true) {
+    if (!enqueueFallbackAgentTurn) {
+      emitBncrLogLine(
+        'warn',
+        '[bncr] command fallback requeue unavailable; continuing inline to preserve delivery',
+      );
+    } else {
+      enqueueFallbackAgentTurn({ sessionKey: nativeCommand.sessionKey });
+      setInboundActivity(accountId, Date.now());
+      scheduleSave();
+      return {
+        accountId,
+        sessionKey: nativeCommand.sessionKey,
+        taskKey: extracted.taskKey ?? null,
+        msgId: msgId ?? null,
+      };
+    }
+  }
+
+  if (
+    !pipelineCommandFallback &&
+    pipelineCommandToAgent &&
+    !isBncrStopCommandText(extracted.text) &&
+    shouldDispatch &&
+    acceptedSessionKey &&
+    enqueueFallbackAgentTurn
+  ) {
+    enqueueFallbackAgentTurn({ sessionKey: acceptedSessionKey });
+    return {
+      accountId,
+      sessionKey: acceptedSessionKey,
       taskKey: extracted.taskKey ?? null,
       msgId: msgId ?? null,
     };

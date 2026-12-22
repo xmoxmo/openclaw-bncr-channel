@@ -386,6 +386,11 @@ export async function handleBncrNativeCommand(params: {
       api,
       channelId,
       accountId,
+      commandName: dispatchToOpenClaw
+        ? String(displayCommand || '')
+            .replace(/^\//, '')
+            .trim() || command.command
+        : command.command,
       msgId: msgId || undefined,
       peer,
       platform: parsed.platform,

@@ -73,6 +73,7 @@ export type BncrConnectionHandlersRuntime = {
   }) => void;
   flushOnConnect: (accountId: string) => void;
   flushOnActivity: (accountId: string) => void;
+  wakeInboundQueueWorkerFromHeartbeat: () => void;
   shouldIgnoreStaleEvent: (args: {
     kind: Exclude<LeaseEventKind, 'connect'>;
     payload: LeaseEventPayload;
@@ -257,6 +258,7 @@ export function createBncrConnectionHandlers(runtime: BncrConnectionHandlersRunt
         context: gatewayContext.context,
       });
       runtime.incrementActivityEvents(accountId);
+      runtime.wakeInboundQueueWorkerFromHeartbeat();
 
       respond(
         true,

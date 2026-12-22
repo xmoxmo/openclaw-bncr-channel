@@ -1054,6 +1054,7 @@ test('admin OpenClaw native command grants owner allowFrom to real sender id', a
     source: 'native',
     authorized: true,
     body: '/status',
+    commandName: 'status',
   });
   assert.deepEqual(calls.builtContexts[0].AccessCommands, {
     authorized: true,

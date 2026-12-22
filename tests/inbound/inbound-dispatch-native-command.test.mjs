@@ -2582,6 +2582,79 @@ test('non-admin /bncr verbose on in direct chat is now allowed (self-admin comma
   assert.equal(enqueueCalls[0].payload.replyToId, 'slash-bncr-verbose-no-admin-direct');
 });
 
+test('command fallback requeues into the ordinary agent lane once', async () => {
+  const { api, calls } = createInboundApiStub({ nativeCommandProducesReply: false });
+  const parsed = parseBncrInboundParams({
+    accountId: 'Primary',
+    clientId: 'client-1',
+    platform: 'tgBot',
+    groupId: '-1001',
+    userId: '10001',
+    isAdmin: true,
+    type: 'text',
+    msg: '/whoami',
+    mimeType: 'text/plain',
+    msgId: 'slash-fallback-requeue-1',
+  });
+  const fallbackCalls = [];
+
+  const result = await dispatchBncrInbound({
+    api,
+    channelId: 'bncr',
+    cfg: {},
+    parsed,
+    canonicalAgentId: 'orion',
+    rememberSessionRoute() {},
+    enqueueFromReply: async () => {},
+    enqueueFallbackAgentTurn: (args) => fallbackCalls.push(args),
+    acceptedSessionKey: 'agent:orion:bncr:group:7467426f743a2d31303031',
+    setInboundActivity() {},
+    scheduleSave() {},
+  });
+
+  assert.equal(fallbackCalls.length, 1);
+  assert.equal(fallbackCalls[0].sessionKey, 'agent:orion:bncr:group:7467426f743a2d31303031');
+  assert.equal(calls.turnRuns.length, 1);
+  assert.equal(calls.turnRuns[0].ctxPayload.CommandTurn?.kind, 'native');
+  assert.equal(result.sessionKey, 'agent:orion:bncr:group:7467426f743a2d31303031');
+});
+
+test('requeued command lane turn does not re-enter command lane requeue', async () => {
+  const { api, calls } = createInboundApiStub({ nativeCommandProducesReply: false });
+  const parsed = parseBncrInboundParams({
+    accountId: 'Primary',
+    clientId: 'client-1',
+    platform: 'tgBot',
+    groupId: '-1001',
+    userId: '10001',
+    isAdmin: true,
+    type: 'text',
+    msg: '/whoami',
+    mimeType: 'text/plain',
+    msgId: 'slash-fallback-requeue-once',
+  });
+  const fallbackCalls = [];
+
+  const result = await dispatchBncrInbound({
+    api,
+    channelId: 'bncr',
+    cfg: {},
+    parsed,
+    canonicalAgentId: 'orion',
+    rememberSessionRoute() {},
+    enqueueFromReply: async () => {},
+    enqueueFallbackAgentTurn: (args) => fallbackCalls.push(args),
+    pipelineCommandFallback: true,
+    pipelineCommandToAgent: true,
+    setInboundActivity() {},
+    scheduleSave() {},
+  });
+
+  assert.equal(fallbackCalls.length, 0);
+  assert.equal(calls.turnRuns.length, 1);
+  assert.equal(result.sessionKey, 'agent:orion:bncr:group:7467426f743a2d31303031');
+});
+
 test('slash command with no native reply falls back to normal bncr agent inbound instead of webchat', async () => {
   const { api, calls } = createInboundApiStub({ nativeCommandProducesReply: false });
   const parsed = parseBncrInboundParams({
@@ -3590,6 +3663,86 @@ test('non-admin bare /stop in direct chat uses unified stop fast path with owner
   assert.equal(parsed.isAdmin, false, 'parsed.isAdmin must not be mutated');
   assert.equal(enqueueCalls[0].payload.text, 'reply from agent');
   assert.equal(enqueueCalls[0].payload.replyToId, 'nonadmin-bare-stop');
+});
+
+test('/stop in command lane stays in the command lane instead of requeuing', async () => {
+  const { api, calls } = createInboundApiStub();
+  const parsed = parseBncrInboundParams({
+    accountId: 'Primary',
+    clientId: 'client-1',
+    platform: 'tgBot',
+    groupId: '0',
+    userId: '20002',
+    isAdmin: false,
+    isGroup: false,
+    shouldRespond: true,
+    type: 'text',
+    msg: '/stop',
+    mimeType: 'text/plain',
+    msgId: 'stop-command-lane',
+  });
+  const fallbackCalls = [];
+  const enqueueCalls = [];
+
+  await dispatchBncrInbound({
+    api,
+    channelId: 'bncr',
+    cfg: {},
+    parsed,
+    canonicalAgentId: 'public',
+    rememberSessionRoute() {},
+    enqueueFromReply: async (args) => {
+      enqueueCalls.push(args);
+    },
+    enqueueFallbackAgentTurn: (args) => fallbackCalls.push(args),
+    acceptedSessionKey: 'agent:public:bncr:direct:20002',
+    pipelineCommandToAgent: true,
+    setInboundActivity() {},
+    scheduleSave() {},
+  });
+
+  assert.equal(fallbackCalls.length, 0);
+  assert.equal(calls.turnRuns.length, 1);
+  assert.equal(calls.turnRuns[0].ctxPayload.CommandTurn?.kind, 'text-slash');
+  assert.equal(calls.turnRuns[0].ctxPayload.CommandTurn?.commandName, 'stop');
+  assert.deepEqual(calls.turnRuns[0].ctxPayload.OwnerAllowFrom, ['20002']);
+});
+
+test('admin bare /status exposes native command name so host can classify it active-run-safe', async () => {
+  const { api, calls } = createInboundApiStub();
+  const parsed = parseBncrInboundParams({
+    accountId: 'Primary',
+    clientId: 'client-1',
+    platform: 'tgBot',
+    groupId: '-1001',
+    userId: '10001',
+    isAdmin: true,
+    type: 'text',
+    msg: '/status',
+    mimeType: 'text/plain',
+    msgId: 'status-native-command-name',
+  });
+
+  await dispatchBncrInbound({
+    api,
+    channelId: 'bncr',
+    cfg: {},
+    parsed,
+    canonicalAgentId: 'orion',
+    rememberSessionRoute() {},
+    enqueueFromReply: async () => {},
+    setInboundActivity() {},
+    scheduleSave() {},
+  });
+
+  assert.equal(calls.turnRuns.length, 1);
+  assert.equal(calls.turnRuns[0].ctxPayload.CommandTurn?.kind, 'native');
+  assert.equal(calls.turnRuns[0].ctxPayload.CommandTurn?.commandName, 'status');
+  assert.equal(calls.turnRuns[0].ctxPayload.CommandTurn?.body, '/status');
+  assert.equal(
+    calls.turnRuns[0].ctxPayload.SessionKey,
+    'agent:orion:bncr:group:7467426f743a2d31303031',
+  );
 });
 
 test('/bncr stop is rejected as unsupported and never sent to agent', async () => {

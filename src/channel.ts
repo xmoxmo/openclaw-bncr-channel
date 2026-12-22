@@ -171,9 +171,7 @@ import {
   HISTORY_SHARD_WORKER_BATCH_LIMIT,
   HISTORY_SHARD_WORKER_INTERVAL_MS,
   INBOUND_QUEUE_BUSY_RETRY_DELAY_MS,
-  INBOUND_QUEUE_WORKER_BATCH_LIMIT,
-  INBOUND_QUEUE_WORKER_INTERVAL_MS,
-  INBOUND_QUEUE_WORKER_MAX_ACTIVE_LANES,
+  INBOUND_QUEUE_HEARTBEAT_FALLBACK_MS,
   MAX_ACCOUNT_ACTIVITY_ENTRIES,
   MAX_DEAD_LETTER_ENTRIES,
   MAX_EARLY_FILE_ACKS,
@@ -225,7 +223,11 @@ import {
 import { createBncrFileTransferRuntimeGroup } from './plugin/file-transfer-runtime-group.ts';
 import { BNCR_GATEWAY_METHODS } from './plugin/gateway-methods.ts';
 import { prepareBncrInboundAcceptance } from './plugin/inbound-acceptance.ts';
-import { buildLegacyInboundQueueLaneKey } from './plugin/inbound-queue-lane.ts';
+import {
+  buildInboundQueueLaneKey,
+  buildLegacyInboundQueueLaneKey,
+  FALLBACK_AGENT_QUEUE_SUFFIX,
+} from './plugin/inbound-queue-lane.ts';
 import { createBncrInboundSurfaceHandlersGroup } from './plugin/inbound-surface-handlers-group.ts';
 import { createBncrMediaOrchestratorsRuntimeGroup } from './plugin/media-orchestrators-runtime-group.ts';
 import { BNCR_CHANNEL_META } from './plugin/meta.ts';
@@ -456,9 +458,10 @@ class BncrBridgeRuntime {
   private pushTimer: NodeJS.Timeout | null = null;
   private historyShardWorkerTimer: NodeJS.Timeout | null = null;
   private historyShardWorkerRunning = false;
-  private inboundQueueWorkerTimer: NodeJS.Timeout | null = null;
   private inboundQueueWorkerRunning = false;
   private inboundQueueWorkerLanes = new Set<string>();
+  private inboundQueueWakePending = false;
+  private lastInboundQueueWakeupAt = 0;
   private pushDrainRunningAccounts = new Set<string>();
   private pushDrainRunningSinceByAccount = new Map<string, number>();
   private pushDrainStuckWarnedAtByAccount = new Map<string, number>();
@@ -1391,22 +1394,28 @@ class BncrBridgeRuntime {
   }
 
   private startInboundQueueWorker() {
-    if (this.inboundQueueWorkerTimer) {
-      clearInterval(this.inboundQueueWorkerTimer);
-      this.inboundQueueWorkerTimer = null;
-    }
+    this.wakeInboundQueueWorker('start');
+  }
+
+  private wakeInboundQueueWorker(reason: string) {
     if (this.stopped) return;
-    this.inboundQueueWorkerTimer = setInterval(() => {
-      void this.tickInboundQueueWorker();
-    }, INBOUND_QUEUE_WORKER_INTERVAL_MS);
-    this.inboundQueueWorkerTimer.unref?.();
+    const wakeupAt = now();
+    this.lastInboundQueueWakeupAt = wakeupAt;
+    if (this.inboundQueueWorkerRunning) {
+      this.inboundQueueWakePending = true;
+      return;
+    }
+    this.logInfo('inbound-queue', `wake|reason=${reason}|at=${wakeupAt}`, { debugOnly: true });
+    void this.tickInboundQueueWorker();
+  }
+
+  private wakeInboundQueueWorkerFromHeartbeat() {
+    if (this.stopped) return;
+    if (now() - this.lastInboundQueueWakeupAt < INBOUND_QUEUE_HEARTBEAT_FALLBACK_MS) return;
+    this.wakeInboundQueueWorker('heartbeat-fallback');
   }
 
   private stopInboundQueueWorker(reason: string) {
-    if (this.inboundQueueWorkerTimer) {
-      clearInterval(this.inboundQueueWorkerTimer);
-      this.inboundQueueWorkerTimer = null;
-    }
     this.logInfo(
       'inbound-queue',
       `inbound queue worker stopped|bridge=${this.bridgeId}|reason=${reason}`,
@@ -1424,6 +1433,10 @@ class BncrBridgeRuntime {
       shouldAccumulate?: boolean;
       defaultAdminAgentId?: string;
       defaultPublicAgentId?: string;
+      queueKey?: string;
+      acceptedSessionKey?: string;
+      pipelineCommandFallback?: boolean;
+      pipelineCommandToAgent?: boolean;
     };
     const cfg = payload.cfg ?? getOpenClawRuntimeConfig(this.api);
     return await dispatchBncrInbound({
@@ -1444,6 +1457,16 @@ class BncrBridgeRuntime {
       defaultPublicAgentId:
         payload.defaultPublicAgentId ??
         this.defaultPublicAgentId({ cfg, fallbackAgentId: this.servingAgentId() }),
+      enqueueFallbackAgentTurn: (fallbackArgs) =>
+        this.enqueueFallbackAgentTurn({
+          queueKey: payload.queueKey,
+          accountId: payload.parsed?.accountId,
+          sessionKey: (fallbackArgs as { sessionKey?: string } | undefined)?.sessionKey,
+          rawPayload: payload,
+        }),
+      acceptedSessionKey: payload.acceptedSessionKey,
+      pipelineCommandFallback: payload.pipelineCommandFallback === true,
+      pipelineCommandToAgent: payload.pipelineCommandToAgent === true,
       now,
       rememberSessionRoute: (sessionKey, accountId, route) =>
         this.rememberSessionRoute(sessionKey, accountId, route),
@@ -1454,6 +1477,37 @@ class BncrBridgeRuntime {
       },
       scheduleSave: () => this.scheduleSave(),
     });
+  }
+
+  private enqueueFallbackAgentTurn(args: unknown): void {
+    const payload = args as {
+      queueKey?: string;
+      accountId?: string;
+      sessionKey?: string;
+      rawPayload?: Record<string, unknown>;
+    };
+    const originalQueueKey = String(payload.queueKey || '').trim();
+    const accountId = String(payload.accountId || '').trim();
+    if (!originalQueueKey || !accountId) return;
+    const fallbackQueueKey = `${originalQueueKey}${FALLBACK_AGENT_QUEUE_SUFFIX}`;
+    const laneKey = buildInboundQueueLaneKey({
+      accountId,
+      sessionKey: payload.sessionKey,
+      fallback: fallbackQueueKey,
+    });
+    const rawPayload: Record<string, unknown> = {
+      ...(payload.rawPayload || {}),
+      dispatchLaneKey: laneKey,
+      pipelineCommandToAgent: false,
+      pipelineCommandFallback: true,
+    };
+    this.stateStore.inboundQueue.enqueue({
+      queueKey: fallbackQueueKey,
+      accountId,
+      dispatchLaneKey: laneKey,
+      payloadJson: JSON.stringify(rawPayload),
+    });
+    this.wakeInboundQueueWorker('fallback-agent');
   }
 
   private isRetryableInboundQueueError(error: unknown): boolean {
@@ -1468,58 +1522,61 @@ class BncrBridgeRuntime {
   }
 
   private async tickInboundQueueWorker(): Promise<void> {
-    if (this.inboundQueueWorkerRunning || this.stopped) return;
+    if (this.stopped) return;
+    if (this.inboundQueueWorkerRunning) {
+      this.inboundQueueWakePending = true;
+      return;
+    }
     this.inboundQueueWorkerRunning = true;
+    this.inboundQueueWakePending = false;
     const owner = `${this.bridgeId}:${Date.now()}:${Math.random().toString(16).slice(2, 8)}`;
+    const activeTasks = new Set<Promise<void>>();
     try {
-      let dispatched = 0;
-      const activeTasks = new Set<Promise<void>>();
-      while (dispatched < INBOUND_QUEUE_WORKER_BATCH_LIMIT && !this.stopped) {
-        while (
-          dispatched < INBOUND_QUEUE_WORKER_BATCH_LIMIT &&
-          this.inboundQueueWorkerLanes.size < INBOUND_QUEUE_WORKER_MAX_ACTIVE_LANES
-        ) {
-          const row = this.stateStore.inboundQueue.claimNext(
-            owner,
-            Array.from(this.inboundQueueWorkerLanes),
-          );
-          if (!row) break;
-          const laneKey =
-            row.dispatchLaneKey ??
-            buildLegacyInboundQueueLaneKey({
-              accountId: row.accountId,
-              queueKey: row.queueKey,
-            });
-          this.inboundQueueWorkerLanes.add(laneKey);
-          dispatched += 1;
-          this.logInfoJson(
-            'inbound-queue',
-            'claim',
-            {
-              id: row.id,
-              queueKey: row.queueKey,
-              accountId: row.accountId,
-              laneKey,
-              legacyLane: !row.dispatchLaneKey,
-              activeLanes: this.inboundQueueWorkerLanes.size,
-            },
-            { debugOnly: true },
-          );
-          const task = this.processInboundQueueRow(row, laneKey, owner).finally(() => {
+      while (!this.stopped) {
+        const row = this.stateStore.inboundQueue.claimNext(
+          owner,
+          Array.from(this.inboundQueueWorkerLanes),
+        );
+        if (!row) break;
+        const laneKey =
+          row.dispatchLaneKey ??
+          buildLegacyInboundQueueLaneKey({
+            accountId: row.accountId,
+            queueKey: row.queueKey,
+          });
+        this.inboundQueueWorkerLanes.add(laneKey);
+        this.logInfoJson(
+          'inbound-queue',
+          'claim',
+          {
+            id: row.id,
+            queueKey: row.queueKey,
+            accountId: row.accountId,
+            laneKey,
+            legacyLane: !row.dispatchLaneKey,
+            activeLanes: this.inboundQueueWorkerLanes.size,
+          },
+          { debugOnly: true },
+        );
+        const task = this.processInboundQueueRow(row, laneKey, owner)
+          .catch((error) => {
+            this.logWarn('inbound-queue', `worker task failed|id=${row.id}|error=${String(error)}`);
+          })
+          .finally(() => {
             activeTasks.delete(task);
           });
-          activeTasks.add(task);
-        }
-        if (activeTasks.size === 0) break;
-        await Promise.race(activeTasks);
-        if (this.inboundQueueWorkerLanes.size >= INBOUND_QUEUE_WORKER_MAX_ACTIVE_LANES) break;
+        activeTasks.add(task);
       }
-      await Promise.all(activeTasks);
     } catch (error) {
       this.logWarn('inbound-queue', `worker tick failed: ${String(error)}`);
     } finally {
       this.inboundQueueWorkerRunning = false;
     }
+    if (this.inboundQueueWakePending && !this.stopped) {
+      this.inboundQueueWakePending = false;
+      void this.tickInboundQueueWorker();
+    }
+    await Promise.all(activeTasks);
   }
 
   private async processInboundQueueRow(
@@ -1534,6 +1591,10 @@ class BncrBridgeRuntime {
       } catch (error) {
         this.stateStore.inboundQueue.markFailed(row.id, error, owner);
         return;
+      }
+      const payloadObject = payload as Record<string, unknown> | null;
+      if (payloadObject && typeof payloadObject === 'object') {
+        payloadObject.queueKey = row.queueKey;
       }
       this.stateStore.inboundQueue.markProcessing(row.id, owner);
       this.logInfoJson(
@@ -1572,6 +1633,7 @@ class BncrBridgeRuntime {
       }
     } finally {
       this.inboundQueueWorkerLanes.delete(laneKey);
+      this.wakeInboundQueueWorker('lane-released');
     }
   }
 
@@ -3698,6 +3760,7 @@ class BncrBridgeRuntime {
       acceptConnection: () => this.acceptConnection(),
       refreshLiveConnectionState: (args) => this.refreshLiveConnectionState(args),
       ...drainTriggers,
+      wakeInboundQueueWorkerFromHeartbeat: () => this.wakeInboundQueueWorkerFromHeartbeat(),
       shouldIgnoreStaleEvent: (args) => this.shouldIgnoreStaleEvent(args),
       incrementConnectEvents: (accountId) =>
         this.incrementCounter(this.connectEventsByAccount, accountId),
@@ -3769,9 +3832,11 @@ class BncrBridgeRuntime {
           return { ok: false, unavailable: true, error: 'sqlite inbound queue unavailable' };
         }
         const result = this.stateStore.inboundQueue.enqueue(args);
-        return result
-          ? { ok: true, duplicate: result.duplicate }
-          : { ok: false, unavailable: true, error: 'sqlite inbound queue unavailable' };
+        if (!result) {
+          return { ok: false, unavailable: true, error: 'sqlite inbound queue unavailable' };
+        }
+        if (result.created) this.wakeInboundQueueWorker('inbound-enqueue');
+        return { ok: true, duplicate: result.duplicate };
       },
       rememberSessionRoute: (sessionKey, accountId, route) =>
         this.rememberSessionRoute(sessionKey, accountId, route),

@@ -78,6 +78,7 @@ export function createNativeCommandTurnContext(args: {
   api: BncrInboundApi;
   channelId: string;
   accountId: string;
+  commandName?: string | null;
   msgId?: string;
   peer: ParsedInbound['peer'];
   platform?: string;
@@ -152,6 +153,7 @@ export function createNativeCommandTurnContext(args: {
         source: 'native',
         authorized: true,
         body: args.body,
+        ...(args.commandName ? { commandName: args.commandName } : {}),
       },
       ...(hookChannelContext ? { channelContext: hookChannelContext } : {}),
       access: {
@@ -183,6 +185,7 @@ export function createNativeCommandTurnContext(args: {
       source: 'native',
       authorized: true,
       body: args.body,
+      ...(args.commandName ? { commandName: args.commandName } : {}),
     };
     if (args.ownerAllowFrom?.length) {
       ctx.OwnerAllowFrom = args.ownerAllowFrom;

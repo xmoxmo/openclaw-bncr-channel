@@ -81,6 +81,7 @@ export function createBncrBridgeSurfaceHandlersGroup(runtime: {
   }) => void;
   flushOnConnect: (accountId: string) => void;
   flushOnActivity: (accountId: string) => void;
+  wakeInboundQueueWorkerFromHeartbeat: () => void;
   shouldIgnoreStaleEvent: (args: {
     kind:
       | 'inbound'
@@ -189,6 +190,7 @@ export function createBncrBridgeSurfaceHandlersGroup(runtime: {
     refreshLiveConnectionState: runtime.refreshLiveConnectionState,
     flushOnConnect: runtime.flushOnConnect,
     flushOnActivity: runtime.flushOnActivity,
+    wakeInboundQueueWorkerFromHeartbeat: runtime.wakeInboundQueueWorkerFromHeartbeat,
     shouldIgnoreStaleEvent: runtime.shouldIgnoreStaleEvent,
     incrementConnectEvents: runtime.incrementConnectEvents,
     incrementActivityEvents: runtime.incrementActivityEvents,

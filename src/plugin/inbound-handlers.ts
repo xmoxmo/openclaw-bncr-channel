@@ -12,7 +12,7 @@ import type {
 } from './channel-inbound-helpers.ts';
 import type { BncrChannelConfigRoot, BncrSceneRecord } from './channel-runtime-types.ts';
 import { buildBncrGatewayEventContext } from './gateway-event-context.ts';
-import { buildInboundQueueLaneKey } from './inbound-queue-lane.ts';
+import { buildInboundQueueLaneKeyForInbound } from './inbound-queue-lane.ts';
 import type { BncrHistoryShardQueue } from './sqlite-state.ts';
 
 type InboundLifecycleStage = 'accepted';
@@ -320,16 +320,22 @@ export function createBncrInboundHandlers(runtime: Omit<BncrInboundHandlersRunti
               fallbackAgentId: defaultAdminAgentId,
             }),
           };
-          const dispatchLaneKey = buildInboundQueueLaneKey({
+          const { laneKey: dispatchLaneKey, pipelineCommand } = buildInboundQueueLaneKeyForInbound({
             accountId,
             sessionKey: acceptance.sessionKey,
             fallback: queueKey,
+            text: extracted.text,
           });
           enqueued = enqueuePersistentInbound({
             queueKey,
             accountId,
             dispatchLaneKey,
-            payloadJson: JSON.stringify({ ...rawPayload, dispatchLaneKey }),
+            payloadJson: JSON.stringify({
+              ...rawPayload,
+              dispatchLaneKey,
+              acceptedSessionKey: acceptance.sessionKey,
+              pipelineCommandToAgent: pipelineCommand,
+            }),
           });
         } catch (error) {
           runtime.logError('inbound', `persistent enqueue failed: ${String(error)}`, {
