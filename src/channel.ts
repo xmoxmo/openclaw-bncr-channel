@@ -458,10 +458,15 @@ class BncrBridgeRuntime {
   private pushTimer: NodeJS.Timeout | null = null;
   private historyShardWorkerTimer: NodeJS.Timeout | null = null;
   private historyShardWorkerRunning = false;
-  private inboundQueueWorkerRunning = false;
-  private inboundQueueWorkerLanes = new Set<string>();
-  private inboundQueueWakePending = false;
+  private readonly inboundQueueLaneScanners = new Map<string, Promise<void>>();
   private lastInboundQueueWakeupAt = 0;
+  private inboundQueueWakeCount = 0;
+  private inboundQueueTestWakeObservers: Array<() => void> = [];
+  private inboundQueueTestDispatchInbound: ((args: unknown) => Promise<unknown>) | null = null;
+  private inboundQueueTestDispatchOutboundHistoryFlush:
+    | typeof dispatchBncrOutboundHistoryFlush
+    | null = null;
+  private inboundQueueTestProcessHistoryShardSlot: typeof processBncrHistoryShardSlot | null = null;
   private pushDrainRunningAccounts = new Set<string>();
   private pushDrainRunningSinceByAccount = new Map<string, number>();
   private pushDrainStuckWarnedAtByAccount = new Map<string, number>();
@@ -487,8 +492,16 @@ class BncrBridgeRuntime {
     }
   >();
   private gatewayContext: GatewayRequestHandlerOptions['context'] | null = null;
-  private dispatchOutboundHistoryFlush = dispatchBncrOutboundHistoryFlush;
-  private processHistoryShardSlot = processBncrHistoryShardSlot;
+  private dispatchOutboundHistoryFlush(args: unknown) {
+    return (this.inboundQueueTestDispatchOutboundHistoryFlush ?? dispatchBncrOutboundHistoryFlush)(
+      args as Parameters<typeof dispatchBncrOutboundHistoryFlush>[0],
+    );
+  }
+  private processHistoryShardSlot(args: unknown) {
+    return (this.inboundQueueTestProcessHistoryShardSlot ?? processBncrHistoryShardSlot)(
+      args as Parameters<typeof processBncrHistoryShardSlot>[0],
+    );
+  }
 
   // Post-ACK work must not inherit the gateway request root. OpenClaw 12.3
   // releases that root as soon as the handler responds, so any later
@@ -499,22 +512,36 @@ class BncrBridgeRuntime {
     });
   }
 
-  // Test seam only: keeps post-ack admission assertions independent from the
-  // heavyweight dispatch payload and history shard state machines.
+  // Test seam only: keeps admission assertions independent from the heavyweight
+  // dispatch payload and history shard state machines.
   setPostAckAdmissionTestHooks(hooks: {
     dispatchOutboundHistoryFlush?: typeof dispatchBncrOutboundHistoryFlush;
     processHistoryShardSlot?: typeof processBncrHistoryShardSlot;
     dispatchInbound?: (args: unknown) => Promise<unknown>;
   }) {
     if (hooks.dispatchOutboundHistoryFlush) {
-      this.dispatchOutboundHistoryFlush = hooks.dispatchOutboundHistoryFlush;
+      this.inboundQueueTestDispatchOutboundHistoryFlush = hooks.dispatchOutboundHistoryFlush;
     }
     if (hooks.processHistoryShardSlot) {
-      this.processHistoryShardSlot = hooks.processHistoryShardSlot;
+      this.inboundQueueTestProcessHistoryShardSlot = hooks.processHistoryShardSlot;
     }
     if (hooks.dispatchInbound) {
-      this.dispatchPersistentInbound = hooks.dispatchInbound;
+      this.inboundQueueTestDispatchInbound = hooks.dispatchInbound;
     }
+    return {
+      wake: (reason: string) => this.wakeInboundQueueWorker(reason),
+      wakeFromHeartbeat: () => this.wakeInboundQueueWorkerFromHeartbeat(),
+      wakeCount: () => this.inboundQueueWakeCount,
+      laneScanners: () => this.inboundQueueLaneScanners,
+      workerLanes: () => new Set(this.inboundQueueLaneScanners.keys()),
+      tick: () => this.triggerInboundQueueMainScanForTest(),
+      waitForCompletion: () => this.waitForInboundQueueCompletionForTest(),
+      enqueue: (args: Record<string, unknown>) =>
+        this.buildInboundSurfaceRuntime().enqueuePersistentInbound?.(args as never) ?? {
+          ok: false,
+          error: 'enqueue unavailable',
+        },
+    };
   }
 
   // File transfer runtime ----------------------------------------------------
@@ -1397,16 +1424,18 @@ class BncrBridgeRuntime {
     this.wakeInboundQueueWorker('start');
   }
 
-  private wakeInboundQueueWorker(reason: string) {
-    if (this.stopped) return;
+  private requestInboundQueueScan(reason: string): void {
     const wakeupAt = now();
     this.lastInboundQueueWakeupAt = wakeupAt;
-    if (this.inboundQueueWorkerRunning) {
-      this.inboundQueueWakePending = true;
-      return;
-    }
     this.logInfo('inbound-queue', `wake|reason=${reason}|at=${wakeupAt}`, { debugOnly: true });
-    void this.tickInboundQueueWorker();
+    this.inboundQueueWakeCount += 1;
+    const scanOwner = `${this.bridgeId}:${wakeupAt}:${Math.random().toString(16).slice(2, 8)}:scan`;
+    this.performInboundQueueMainScan(scanOwner);
+  }
+
+  private wakeInboundQueueWorker(reason: string) {
+    if (this.stopped) return;
+    this.requestInboundQueueScan(reason);
   }
 
   private wakeInboundQueueWorkerFromHeartbeat() {
@@ -1416,6 +1445,9 @@ class BncrBridgeRuntime {
   }
 
   private stopInboundQueueWorker(reason: string) {
+    this.inboundQueueWakeCount = 0;
+    // Active lane scanners delete their own marker in finally. Clearing the map
+    // here would allow a duplicate scanner for the same lane during restart.
     this.logInfo(
       'inbound-queue',
       `inbound queue worker stopped|bridge=${this.bridgeId}|reason=${reason}`,
@@ -1423,7 +1455,29 @@ class BncrBridgeRuntime {
     );
   }
 
+  private triggerInboundQueueMainScanForTest(): Promise<void> {
+    this.wakeInboundQueueWorker('test-tick');
+    // Yield once so the main scan can start lane scanners without waiting for
+    // same-lane or other-lane work to finish; the runtime never waits here.
+    return new Promise<void>((resolve) => setImmediate(resolve));
+  }
+
+  private waitForInboundQueueCompletionForTest(): Promise<void> {
+    if (this.inboundQueueLaneScanners.size === 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this.inboundQueueTestWakeObservers.push(resolve);
+    });
+  }
+
+  private notifyInboundQueueTestObservers(): void {
+    if (this.inboundQueueLaneScanners.size > 0) return;
+    for (const resolve of this.inboundQueueTestWakeObservers.splice(0)) resolve();
+  }
+
   private async dispatchPersistentInbound(args: unknown): Promise<unknown> {
+    if (this.inboundQueueTestDispatchInbound) {
+      return await this.inboundQueueTestDispatchInbound(args);
+    }
     const payload = args as {
       cfg?: BncrChannelConfigRoot;
       parsed?: Parameters<typeof dispatchBncrInbound>[0]['parsed'];
@@ -1501,13 +1555,13 @@ class BncrBridgeRuntime {
       pipelineCommandToAgent: false,
       pipelineCommandFallback: true,
     };
-    this.stateStore.inboundQueue.enqueue({
+    const result = this.stateStore.inboundQueue.enqueue({
       queueKey: fallbackQueueKey,
       accountId,
       dispatchLaneKey: laneKey,
       payloadJson: JSON.stringify(rawPayload),
     });
-    this.wakeInboundQueueWorker('fallback-agent');
+    if (result?.created) this.wakeInboundQueueWorker('fallback-agent');
   }
 
   private isRetryableInboundQueueError(error: unknown): boolean {
@@ -1521,62 +1575,68 @@ class BncrBridgeRuntime {
     );
   }
 
-  private async tickInboundQueueWorker(): Promise<void> {
-    if (this.stopped) return;
-    if (this.inboundQueueWorkerRunning) {
-      this.inboundQueueWakePending = true;
-      return;
+  private performInboundQueueMainScan(scanOwner: string): void {
+    const lanes = this.stateStore.inboundQueue.listRunnableLanes(now(), scanOwner);
+    for (const laneKey of lanes) {
+      if (this.stopped) break;
+      this.startInboundQueueLaneScanner(laneKey, scanOwner);
     }
-    this.inboundQueueWorkerRunning = true;
-    this.inboundQueueWakePending = false;
-    const owner = `${this.bridgeId}:${Date.now()}:${Math.random().toString(16).slice(2, 8)}`;
-    const activeTasks = new Set<Promise<void>>();
-    try {
-      while (!this.stopped) {
-        const row = this.stateStore.inboundQueue.claimNext(
-          owner,
-          Array.from(this.inboundQueueWorkerLanes),
-        );
-        if (!row) break;
-        const laneKey =
-          row.dispatchLaneKey ??
-          buildLegacyInboundQueueLaneKey({
-            accountId: row.accountId,
-            queueKey: row.queueKey,
-          });
-        this.inboundQueueWorkerLanes.add(laneKey);
-        this.logInfoJson(
-          'inbound-queue',
-          'claim',
-          {
-            id: row.id,
-            queueKey: row.queueKey,
-            accountId: row.accountId,
-            laneKey,
-            legacyLane: !row.dispatchLaneKey,
-            activeLanes: this.inboundQueueWorkerLanes.size,
-          },
-          { debugOnly: true },
-        );
-        const task = this.processInboundQueueRow(row, laneKey, owner)
-          .catch((error) => {
-            this.logWarn('inbound-queue', `worker task failed|id=${row.id}|error=${String(error)}`);
-          })
-          .finally(() => {
-            activeTasks.delete(task);
-          });
-        activeTasks.add(task);
+  }
+
+  private startInboundQueueLaneScanner(laneKey: string, scanOwner: string): void {
+    if (this.inboundQueueLaneScanners.has(laneKey)) return;
+    const runner = Promise.resolve()
+      .then(() => this.runInboundQueueLaneScanner(laneKey, scanOwner))
+      .catch((error) => {
+        this.logWarn('inbound-queue', `lane scan failed|lane=${laneKey}|error=${String(error)}`);
+      })
+      .finally(() => {
+        if (this.inboundQueueLaneScanners.get(laneKey) === runner) {
+          this.inboundQueueLaneScanners.delete(laneKey);
+        }
+        // A message can arrive after the lane scanner's final empty check but
+        // before its activity marker is released. Recheck after release so that
+        // wake is picked up by a fresh main scan instead of waiting for heartbeat.
+        if (
+          !this.stopped &&
+          this.stateStore.inboundQueue.hasRunnableLane(laneKey, now(), scanOwner)
+        ) {
+          this.wakeInboundQueueWorker('lane-released');
+        }
+        this.notifyInboundQueueTestObservers();
+      });
+    this.inboundQueueLaneScanners.set(laneKey, runner);
+  }
+
+  private async runInboundQueueLaneScanner(laneKey: string, scanOwner: string): Promise<void> {
+    const owner = `${scanOwner}:${laneKey}`;
+    while (!this.stopped) {
+      const row = this.stateStore.inboundQueue.claimNextInLane(laneKey, owner);
+      if (!row) {
+        if (!this.stateStore.inboundQueue.hasRunnableLane(laneKey, now(), owner)) break;
+        continue;
       }
-    } catch (error) {
-      this.logWarn('inbound-queue', `worker tick failed: ${String(error)}`);
-    } finally {
-      this.inboundQueueWorkerRunning = false;
+      const claimedLaneKey =
+        row.dispatchLaneKey ??
+        buildLegacyInboundQueueLaneKey({
+          accountId: row.accountId,
+          queueKey: row.queueKey,
+        });
+      this.logInfoJson(
+        'inbound-queue',
+        'claim',
+        {
+          id: row.id,
+          queueKey: row.queueKey,
+          accountId: row.accountId,
+          laneKey: claimedLaneKey,
+          legacyLane: !row.dispatchLaneKey,
+          activeLanes: this.inboundQueueLaneScanners.size,
+        },
+        { debugOnly: true },
+      );
+      await this.processInboundQueueRow(row, claimedLaneKey, owner);
     }
-    if (this.inboundQueueWakePending && !this.stopped) {
-      this.inboundQueueWakePending = false;
-      void this.tickInboundQueueWorker();
-    }
-    await Promise.all(activeTasks);
   }
 
   private async processInboundQueueRow(
@@ -1631,9 +1691,6 @@ class BncrBridgeRuntime {
           `failed|id=${row.id}|accountId=${row.accountId}|attempts=${result.attempts}|terminal=${result.terminal}|error=${String(error)}`,
         );
       }
-    } finally {
-      this.inboundQueueWorkerLanes.delete(laneKey);
-      this.wakeInboundQueueWorker('lane-released');
     }
   }
 
@@ -3675,10 +3732,11 @@ class BncrBridgeRuntime {
         defaultAdminAgentId: canonicalAgentId,
         defaultPublicAgentId: this.defaultPublicAgentId({ cfg, fallbackAgentId: canonicalAgentId }),
         now,
-        rememberSessionRoute: (sessionKey, accountId, route) =>
+        rememberSessionRoute: (sessionKey: string, accountId: string, route: BncrRoute) =>
           this.rememberSessionRoute(sessionKey, accountId, route),
-        enqueueFromReply: (args) => this.enqueueFromReply(args),
-        setInboundActivity: (accountId, at) => {
+        enqueueFromReply: (args: Parameters<BncrBridgeRuntime['enqueueFromReply']>[0]) =>
+          this.enqueueFromReply(args),
+        setInboundActivity: (accountId: string, at: number) => {
           this.lastInboundByAccount.set(accountId, at);
           this.markActivity(accountId, at);
         },

@@ -134,7 +134,11 @@ export type BncrInboundQueueFailureResult = {
 
 export type BncrInboundQueue = {
   enqueue: (input: BncrInboundQueueCreateInput) => BncrInboundQueueCreateResult | null;
+  hasRunnable: (skipLanes?: readonly string[], timestamp?: number, owner?: string) => boolean;
   claimNext: (owner?: string, skipLanes?: readonly string[]) => BncrInboundQueueRow | null;
+  listRunnableLanes: (timestamp?: number, owner?: string) => string[];
+  hasRunnableLane: (laneKey: string, timestamp?: number, owner?: string) => boolean;
+  claimNextInLane: (laneKey: string, owner?: string) => BncrInboundQueueRow | null;
   markProcessing: (id: number, owner?: string) => boolean;
   markFailed: (id: number, error: unknown, owner?: string) => BncrInboundQueueFailureResult;
   defer: (id: number, delayMs: number, error: unknown, owner?: string) => boolean;
@@ -613,6 +617,11 @@ const HISTORY_SHARD_MAX_ATTEMPTS = 8;
 const HISTORY_SHARD_RETRY_BASE_MS = 5_000;
 const HISTORY_SHARD_RETRY_MAX_MS = 5 * 60 * 1000;
 const HISTORY_CONSUMED_TOMBSTONE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const INBOUND_QUEUE_LANE_EXPR = `CASE
+    WHEN dispatch_lane_key IS NULL OR dispatch_lane_key = '' THEN account_id
+    ELSE dispatch_lane_key
+  END`;
+
 const INBOUND_QUEUE_LEASE_MS = 5 * 60 * 1000;
 const INBOUND_QUEUE_MAX_ATTEMPTS = 8;
 const INBOUND_QUEUE_RETRY_BASE_MS = 2_000;
@@ -3058,7 +3067,7 @@ export function createBncrSqliteStateDatabase(
              updated_at = ?
          WHERE status IN ('claimed', 'processing')
            AND lease_expires_at IS NOT NULL
-           AND lease_expires_at < ?${skipCondition}${ownerCondition}`,
+         AND lease_expires_at < ?${skipCondition}${ownerCondition}`,
         )
         .run(timestamp, timestamp, ...skipped, ...ownerParams);
       return Number(result.changes);
@@ -3288,15 +3297,13 @@ export function createBncrSqliteStateDatabase(
     skipLanes: readonly string[] = [],
   ): BncrInboundQueueRow | null {
     const timestamp = now();
+    if (!hasRunnableInbound(skipLanes, timestamp, owner)) return null;
     const lanes = Array.from(
       new Set(skipLanes.map((value) => String(value || '').trim()).filter(Boolean)),
     );
     const laneCondition =
       lanes.length > 0
-        ? ` AND (CASE
-              WHEN dispatch_lane_key IS NULL OR dispatch_lane_key = '' THEN account_id
-              ELSE dispatch_lane_key
-            END) NOT IN (${lanes.map(() => '?').join(', ')})`
+        ? ` AND ${INBOUND_QUEUE_LANE_EXPR} NOT IN (${lanes.map(() => '?').join(', ')})`
         : '';
     return runWriteTransaction(db, () => {
       db.prepare(
@@ -3325,6 +3332,150 @@ export function createBncrSqliteStateDatabase(
            LIMIT 1`,
         )
         .get(INBOUND_QUEUE_MAX_ATTEMPTS, timestamp, owner, ...lanes) as
+        | Parameters<typeof parseInboundQueueRow>[0]
+        | undefined;
+      if (!row) return null;
+      const result = db
+        .prepare(
+          `UPDATE inbound_queue
+           SET status = 'claimed',
+               claim_owner = ?,
+               claimed_at = ?,
+               lease_expires_at = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'queued'`,
+        )
+        .run(owner, timestamp, timestamp + INBOUND_QUEUE_LEASE_MS, timestamp, row.id);
+      if (Number(result.changes) === 0) return null;
+      return {
+        ...parseInboundQueueRow(row),
+        status: 'claimed',
+        owner,
+      };
+    });
+  }
+
+  function hasRunnableInbound(
+    skipLanes: readonly string[] = [],
+    timestamp = now(),
+    owner = 'bncr-node',
+  ): boolean {
+    const lanes = Array.from(
+      new Set(skipLanes.map((value) => String(value || '').trim()).filter(Boolean)),
+    );
+    const laneCondition =
+      lanes.length > 0
+        ? ` AND ${INBOUND_QUEUE_LANE_EXPR} NOT IN (${lanes.map(() => '?').join(', ')})`
+        : '';
+    const expiredLease = db
+      .prepare(
+        `SELECT 1
+         FROM inbound_queue
+         WHERE status IN ('claimed','processing')
+           AND lease_expires_at IS NOT NULL
+           AND lease_expires_at < ?
+         LIMIT 1`,
+      )
+      .get(timestamp);
+    if (expiredLease) return true;
+    const readyRow = db
+      .prepare(
+        `SELECT 1
+         FROM inbound_queue
+         WHERE status = 'queued'
+           AND attempts < ?
+           AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+           AND (claim_owner IS NULL OR claim_owner = ?)${laneCondition}
+         LIMIT 1`,
+      )
+      .get(INBOUND_QUEUE_MAX_ATTEMPTS, timestamp, owner, ...lanes);
+    return Boolean(readyRow);
+  }
+
+  function recoverExpiredInboundLeases(timestamp: number, lane?: string): void {
+    const laneCondition = lane ? ` AND ${INBOUND_QUEUE_LANE_EXPR} = ?` : '';
+    db.prepare(
+      `UPDATE inbound_queue
+       SET status = 'queued',
+           last_error = 'stale lease recovered',
+           claim_owner = NULL,
+           claimed_at = NULL,
+           lease_expires_at = NULL,
+           next_attempt_at = NULL,
+           updated_at = ?
+       WHERE status IN ('claimed','processing')
+         AND lease_expires_at IS NOT NULL
+         AND lease_expires_at < ?${laneCondition}`,
+    ).run(timestamp, timestamp, ...(lane ? [lane] : []));
+  }
+
+  function listRunnableInboundLanes(timestamp = now(), owner = 'bncr-node'): string[] {
+    return runWriteTransaction(db, () => {
+      // Main scan owns global stale lease recovery across all lanes.
+      recoverExpiredInboundLeases(timestamp);
+      const rows = db
+        .prepare(
+          `SELECT DISTINCT ${INBOUND_QUEUE_LANE_EXPR} AS lane_key
+           FROM inbound_queue
+           WHERE status = 'queued'
+             AND attempts < ?
+             AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+             AND (claim_owner IS NULL OR claim_owner = ?)
+           ORDER BY lane_key ASC`,
+        )
+        .all(INBOUND_QUEUE_MAX_ATTEMPTS, timestamp, owner) as Array<{ lane_key: string }>;
+      return rows.map((row) => String(row.lane_key || '').trim()).filter((lane) => lane.length > 0);
+    });
+  }
+
+  function hasRunnableInboundLane(
+    laneKey: string,
+    timestamp = now(),
+    owner = 'bncr-node',
+  ): boolean {
+    const lane = String(laneKey || '').trim();
+    if (!lane) return false;
+    return runWriteTransaction(db, () => {
+      recoverExpiredInboundLeases(timestamp, lane);
+      const row = db
+        .prepare(
+          `SELECT 1
+           FROM inbound_queue
+           WHERE ${INBOUND_QUEUE_LANE_EXPR} = ?
+             AND status = 'queued'
+             AND attempts < ?
+             AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+             AND (claim_owner IS NULL OR claim_owner = ?)
+           LIMIT 1`,
+        )
+        .get(lane, INBOUND_QUEUE_MAX_ATTEMPTS, timestamp, owner);
+      return Boolean(row);
+    });
+  }
+
+  function claimNextInboundInLane(
+    laneKey: string,
+    owner = 'bncr-node',
+  ): BncrInboundQueueRow | null {
+    const lane = String(laneKey || '').trim();
+    if (!lane) return null;
+    const timestamp = now();
+    return runWriteTransaction(db, () => {
+      recoverExpiredInboundLeases(timestamp, lane);
+      const row = db
+        .prepare(
+          `SELECT id, queue_key, account_id, dispatch_lane_key, status, attempts, payload_json,
+                  last_error, next_attempt_at, claim_owner, created_at, updated_at
+           FROM inbound_queue
+           WHERE ${INBOUND_QUEUE_LANE_EXPR} = ?
+             AND status = 'queued'
+             AND attempts < ?
+             AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+             AND (claim_owner IS NULL OR claim_owner = ?)
+           ORDER BY created_at ASC, id ASC
+           LIMIT 1`,
+        )
+        .get(lane, INBOUND_QUEUE_MAX_ATTEMPTS, timestamp, owner) as
         | Parameters<typeof parseInboundQueueRow>[0]
         | undefined;
       if (!row) return null;
@@ -3500,13 +3651,17 @@ export function createBncrSqliteStateDatabase(
 
   const inboundQueue: BncrInboundQueue = {
     enqueue: enqueueInbound,
+    hasRunnable: hasRunnableInbound,
     claimNext: claimNextInbound,
+    listRunnableLanes: listRunnableInboundLanes,
+    hasRunnableLane: hasRunnableInboundLane,
+    claimNextInLane: claimNextInboundInLane,
     markProcessing: markInboundProcessing,
     markFailed: markInboundFailed,
     defer: deferInbound,
     markCompleted: markInboundCompleted,
     // Any live worker may resume rows left by a previous process; ownership is
-    // re-established by claimNext with the new owner token.
+    // re-established by claimNext/claimNextInLane with the new owner token.
     recoverInFlight: recoverInboundInFlight,
     list: listInboundQueue,
   };

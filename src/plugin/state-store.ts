@@ -1474,7 +1474,15 @@ export function createBncrStateStore(runtime: {
       if (!sqliteState) return null;
       return sqliteState.inboundQueue.enqueue(input);
     },
+    hasRunnable: (skipLanes, timestamp, owner) =>
+      sqliteState?.inboundQueue.hasRunnable(skipLanes, timestamp, owner) ?? false,
     claimNext: (owner, skipLanes) => sqliteState?.inboundQueue.claimNext(owner, skipLanes) ?? null,
+    listRunnableLanes: (timestamp, owner) =>
+      sqliteState?.inboundQueue.listRunnableLanes(timestamp, owner) ?? [],
+    hasRunnableLane: (laneKey, timestamp, owner) =>
+      sqliteState?.inboundQueue.hasRunnableLane(laneKey, timestamp, owner) ?? false,
+    claimNextInLane: (laneKey, owner) =>
+      sqliteState?.inboundQueue.claimNextInLane(laneKey, owner) ?? null,
     markProcessing: (id, owner) => sqliteState?.inboundQueue.markProcessing(id, owner) ?? false,
     markFailed: (id, error, owner) =>
       sqliteState?.inboundQueue.markFailed(id, error, owner) ?? { attempts: 0, terminal: false },
